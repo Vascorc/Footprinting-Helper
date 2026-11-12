@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "footprint-defensivo"
+version = "1.0.0"
+description = "Footprinting defensivo: descubra o que a sua organizacao expoe."
+requires-python = ">=3.10"
+dependencies = ["httpx>=0.27", "dnspython>=2.6", "beautifulsoup4>=4.12", "lxml>=5.0", "fastapi>=0.110",
+                "uvicorn>=0.29", "APScheduler>=3.10,<4", "reportlab>=4.0", "pypdf>=4.0", "PySide6-Essentials>=6.6"]
+
+[project.scripts]
+footprint = "footprint.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["footprint*"]
+
+[tool.setuptools.package-data]
+footprint = ["web/templates/*.html", "assets/*"]

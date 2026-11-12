@@ -1,0 +1,182 @@
+# Footprinting Helper
+
+Ferramenta de footprinting defensivo. Uma organização aponta-a aos seus próprios sites e domínios
+para saber que informação fica visível a quem a observa de fora, e recebe um relatório com o que
+foi encontrado e como corrigir.
+
+Projeto de SRC (MCIF 2026/2027), tema 16, *Development of network testing tools*: a ferramenta
+organiza os testes num fluxo configurável, automatiza-os e repete-os em rotinas agendadas.
+
+> Use apenas em sistemas da sua organização ou para os quais tem autorização escrita. A ferramenta
+> faz só pedidos HTTP e DNS normais, identifica-se no User-Agent, respeita o `robots.txt` no
+> crawler e não tenta explorar nenhuma falha.
+
+## Instalação
+
+Precisa de Python 3.10 ou superior. Não é preciso abrir nenhuma consola: o instalador é uma janela
+com o progresso, e no fim cria o atalho do Footprinting Helper no ambiente de trabalho e no menu Iniciar.
+
+**Windows:** duplo clique em `Instalar Footprinting Helper` (ou em `scripts/build.bat`; `scripts/Instalar-Footprint.vbs`, que faz o mesmo e não deixa
+aparecer nenhuma janela preta). Se o Python não estiver instalado, é indicado onde o obter; na
+instalação do Python marque *Add python.exe to PATH* e *py launcher*.
+
+**Linux e macOS:** `scripts/build.sh`. Abre a mesma janela; sem ambiente gráfico
+(por exemplo num servidor) instala em modo texto. Em Linux o Tk vem separado do Python
+(`sudo apt install python3-tk`).
+
+Opções (aceites por `scripts/build.sh` e `scripts/build.bat`, por exemplo `scripts/build.bat --js`): `--js` instala o Playwright para o
+crawler renderizar JavaScript, `--no-tests` salta os testes finais, `--cli` força o modo texto,
+`--auto` instala sem esperar pelo botão.
+
+O instalador cria `app/.venv`, instala as dependências, regista a aplicação e verifica que tudo
+importa e que os testes passam. Voltar a corrê-lo repara uma instalação estragada.
+
+**Desinstalar:** duplo clique em `Desinstalar Footprinting Helper` (ou `python app/installer/uninstall.pyw`; `--cli --yes` em modo texto).
+Remove o `.venv`, os atalhos e **todos os dados do utilizador** (`app/data`: definições, palavra-passe do e-mail, rotinas, resultados e relatórios), para nada passar por engano de um computador para outro; o código fica. Só `--keep-data` (linha de comandos) mantém os dados. Relatórios que guardou fora de `app/data` não são tocados.
+
+**À mão:** `cd app`, `python -m venv .venv`, ativar o ambiente e `pip install -e .`.
+
+Com o ambiente ativo fica disponível o comando `footprint`. Sem o instalar, `python -m footprint`
+(dentro de `app/`) faz o mesmo depois de `pip install -r ../scripts/requirements.txt`.
+
+O logótipo e os ícones saem de `app/footprinting.png`; para os regenerar depois de trocar a imagem:
+`python app/tools/make_icons.py` (precisa de Pillow).
+
+## Utilização
+
+### Aplicação
+
+```
+footprint gui            # ou atalho Footprinting Helper, ou scripts/open-gui-interface.bat / .sh
+```
+
+Abre a aplicação numa janela própria (Qt). Ao fechar a janela, a aplicação fica na bandeja do
+sistema para as rotinas continuarem a correr; para a fechar de vez use Sair no ícone da bandeja ou
+no menu Ficheiro. Esse comportamento desliga-se nas Definições. Separadores:
+
+| Separador | Para que serve |
+|---|---|
+| Analisar | Indicar um ou mais alvos, escolher o fluxo e iniciar. A análise corre em segundo plano. |
+| Fluxo de procura | Ver os fluxos, criar os seus (que passos correm, limites do crawler) e escolher o predefinido. |
+| Agendamento | Marcar análises: uma vez, todos os dias, em certos dias da semana ou num dia do mês. |
+| Relatório | Escolher as secções que entram no relatório, a gravidade mínima, os formatos e o envio por e-mail no fim. |
+| Resultados | Histórico das análises, com os achados, o relatório, exportação e importação em JSON. |
+| Analisar e-mail | Analisar o cabeçalho de uma mensagem ou um ficheiro `.eml`. |
+| Definições | Nome da organização e servidor SMTP. |
+
+### Linha de comandos
+
+```
+footprint exemplo.pt                               # análise completa (fluxo predefinido)
+footprint -f rapido exemplo.pt loja.exemplo.pt     # vários alvos, outro fluxo
+footprint -m http,tech,dns exemplo.pt              # só alguns módulos
+footprint -iL alvos.txt -oA relatorios/semana45    # alvos de um ficheiro; PDF, HTML, MD e JSON
+footprint exemplo.pt -oP r.pdf --sections resumo,tech,dns --email seguranca@exemplo.pt
+
+footprint schedule add exemplo.pt --weekly seg --at 20:00   # todas as segundas às 20h
+footprint schedule list | remove ID | run ID
+footprint daemon                                   # só o agendador, sem interface
+footprint web                                      # interface no browser, para máquinas sem ambiente gráfico
+footprint history | report ID --formats pdf,md | flows
+footprint email mensagem.eml
+```
+
+`footprint -h` e `footprint COMANDO -h` mostram todas as opções.
+
+As rotinas só correm enquanto a aplicação (mesmo na bandeja) ou `footprint daemon` estiver aberto.
+Para ficarem sempre ativas, ponha `footprint daemon` a arrancar com o sistema (Agendador de Tarefas no Windows,
+systemd no Linux).
+
+### Envio por e-mail
+
+Configure o SMTP em Definições e ative o envio no separador Relatório. No Gmail e no Outlook é
+preciso uma palavra-passe de aplicação. A palavra-passe fica em `data/settings.json`, só neste
+computador; em alternativa, defina a variável de ambiente `FOOTPRINT_SMTP_PASSWORD`.
+
+## O que analisa
+
+| Módulo | Conteúdo |
+|---|---|
+| `http` | Cabeçalhos de toda a cadeia de redirecionamentos, IP, protocolo, explicação de cada cabeçalho, os que revelam informação e avaliação dos cabeçalhos de segurança (HSTS, CSP, X-Frame-Options...). |
+| `tech` | 175 assinaturas de 145 tecnologias (servidor, SO, linguagem, framework, CMS, e-commerce, plugins, bibliotecas JS, CDN, WAF, cache, analytics), com versão, confiança e evidências. Infere a versão do SO pelo pacote do servidor e avisa quando há CDN ou proxy à frente ou evidências contraditórias. |
+| `source` | Meta author e generator, comentários HTML com alertas (credenciais, IPs, caminhos, SQL), e-mails (incluindo ofuscados e protegidos pelo Cloudflare), telefones, nomes, formulários, scripts (SRI, source maps) e flags dos cookies. |
+| `urls` | Árvore de diretorias, parâmetros (os que merecem revisão ficam assinalados), ficheiros por tipo (backups, configuração, documentos), endpoints XHR/fetch, subdomínios, domínios externos e links para urlscan.io, crt.sh, Wayback Machine, BuiltWith e pesquisas Google. |
+| `crawler` | Percorre o site respeitando o `robots.txt`, opcionalmente com renderização de JavaScript, recolhe contactos e lê os metadados de PDF, DOCX, XLSX, PPTX e ODT (autor, software, empresa, utilizadores em caminhos). |
+| `dns` | Registos A, AAAA, MX, NS, TXT, SOA, CAA e CNAME, avaliação de SPF e DMARC, teste de transferência de zona (AXFR) em cada servidor de nomes, serviços revelados por registos TXT e subdomínios em Certificate Transparency (crt.sh). |
+| `active` | `robots.txt`, `sitemap.xml`, `humans.txt`, `security.txt` e a assinatura da página 404. |
+
+A análise de e-mail mostra remetente, Return-Path, IP de origem, percurso `Received` com atrasos,
+SPF, DKIM e DMARC, software de envio, pixels de abertura, links de redirecionamento e serviços de
+tracking. A geolocalização do IP usa o ipwho.is e pode ser desligada.
+
+Cada achado tem gravidade (alta, média, baixa) e recomendação. A pontuação de exposição (0 a 100)
+soma 15, 6 e 2 pontos por achado de cada gravidade; serve para comparar análises do mesmo alvo ao
+longo do tempo, não é uma medida de risco absoluta.
+
+## Reproduzir a validação
+
+O projeto traz um site de laboratório local com fugas de informação plantadas
+(`app/lab/lab_server.py`, dicionário `EXPECTED`). Os testes correm a ferramenta contra ele e confirmam
+que encontra todas, que o crawler não visita o caminho proibido no `robots.txt`, que os relatórios
+respeitam as secções escolhidas e que o e-mail chega com o anexo (a um servidor SMTP falso local).
+
+```
+cd app && python -m unittest discover -s tests -v   # 25 testes, cerca de 2 segundos, sem Internet
+```
+
+Para ver o mesmo à mão:
+
+```
+footprint lab                                  # num terminal
+footprint http://127.0.0.1:8099 -v -oA demo    # noutro
+```
+
+## Estrutura
+
+```
+README.md, Instalar Footprinting Helper.lnk, Desinstalar Footprinting Helper.lnk    atalhos de instalação/desinstalação
+scripts/           build.bat/.sh (instalar), open-gui-interface.bat/.sh (abrir a app), open-in-cmd.bat/.sh (linha de comandos)
+app/
+  footprint/
+    engine/        módulos de análise e orquestrador (scan.py)
+    pipeline.py    analisar -> guardar -> relatório -> e-mail; execução em background
+    scheduler/     rotinas (APScheduler)
+    reports/       PDF, HTML, Markdown, JSON e envio SMTP
+    desktop/       aplicação de janela (Qt, PySide6)
+    web/           interface alternativa no browser (FastAPI), para servidores sem ecrã
+    assets/        logótipo e ícones
+    cli.py         linha de comandos
+  installer/       instalador gráfico (Tk) e a sua lógica
+  lab/             site de laboratório
+  tests/           validação
+  tools/           geração dos ícones
+  exemplos/        relatório e capturas de exemplo
+  data/            resultados, relatórios, rotinas e definições (criada ao usar)
+```
+
+Decisões de desenho: o trabalho é quase todo espera de rede, por isso o motor é assíncrono
+(`asyncio` + `httpx`) e analisa vários alvos e páginas em paralelo. O CLI, a interface e o
+agendador chamam o mesmo `pipeline.execute`, para darem sempre o mesmo resultado. Os relatórios
+PDF, HTML e Markdown saem de um único modelo intermédio. Tudo é guardado localmente em JSON e não
+há telemetria. A aplicação de janela chama o motor diretamente, sem servidor nem portas abertas. A
+interface alternativa no browser só aceita ligações de `127.0.0.1` e rejeita pedidos de outras origens.
+
+## Limitações conhecidas
+
+- Os módulos `dns` (incluindo AXFR e crt.sh) e a geolocalização de IP não foram validados contra
+  servidores reais: o ambiente onde a ferramenta foi desenvolvida não tinha acesso DNS nem à
+  Internet. A lógica de avaliação de SPF e DMARC tem testes unitários. Para validar o AXFR em
+  laboratório, use uma zona própria num BIND local ou `zonetransfer.me`, que existe para esse fim.
+- A deteção de tecnologias depende de assinaturas; uma CDN ou um proxy escondem a origem.
+- A renderização de JavaScript precisa do Playwright (`pip install playwright` e
+  `playwright install chromium`) e não foi testada.
+- O crawler fica no host indicado; não segue para subdomínios.
+- Testado em Linux com Python 3.13; em Windows e macOS deve funcionar mas não foi verificado. Isso inclui
+  `scripts/build.bat`, `scripts/Instalar-Footprint.vbs`, os atalhos `.lnk` e a escala em ecrãs de alta resolução. O instalador
+  gráfico foi testado em Linux (Tk sob Xvfb) até ao fim da instalação.
+- `app/footprinting.png` é uma imagem de banco de imagens com marca de água; antes de distribuir a
+  ferramenta troque-a por uma versão licenciada ou original e regenere os ícones.
+- A aplicação de janela foi testada sem ecrã (modo offscreen do Qt); o ícone da bandeja não pôde
+  ser testado nesse modo.
+- Em Linux a janela precisa de bibliotecas de sistema (`libegl1`, `libxkbcommon-x11-0`,
+  `libxcb-cursor0`); o `scripts/build.sh` avisa se faltarem.

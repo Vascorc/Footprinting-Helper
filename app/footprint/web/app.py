@@ -1,0 +1,311 @@
+"""Interface gráfica: servidor web local (só 127.0.0.1) com a aplicacao numa página."""
+from __future__ import annotations
+
+import re
+import threading
+import webbrowser
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
+
+from .. import __version__, storage
+from ..config import MODULES, REPORT_SECTIONS
+from ..engine.email_analysis import analyze_email
+from ..pipeline import all_flows, config_for, jobs
+from ..reports import builder
+from ..reports.mailer import MailError, send_report
+from ..scheduler.scheduler import describe, run_schedule, scheduler, validate
+
+INDEX = Path(__file__).parent / "templates" / "index.html"
+MASK = "********"
+ALLOWED_HOSTS = re.compile(r"^(127\.0\.0\.1|localhost)(:\d+)?$")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    scheduler.start()
+    yield
+    scheduler.shutdown()
+
+
+app = FastAPI(title="Footprinting Helper", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
+
+
+@app.middleware("http")
+async def local_only(request: Request, call_next):
+    """A interface guarda credenciais SMTP e lanca análises: só aceita pedidos locais e da própria página."""
+    if not ALLOWED_HOSTS.match(request.headers.get("host", "")):
+        return PlainTextResponse("Host não permitido.", status_code=403)
+    origin = request.headers.get("origin")
+    if request.method not in ("GET", "HEAD") and origin and not ALLOWED_HOSTS.match(origin.split("://", 1)[-1]):
+        return PlainTextResponse("Origem não permitida.", status_code=403)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'self'"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+def _public_settings() -> dict[str, Any]:
+    s = storage.load_settings()
+    s["smtp"] = {**s["smtp"], "password": MASK if s["smtp"].get("password") else ""}
+    return s
+
+
+def _parse_targets(value: Any) -> list[str]:
+    items = re.split(r"[\s,;]+", value) if isinstance(value, str) else list(value or [])
+    targets = [t.strip() for t in items if t and t.strip()]
+    if not targets:
+        raise HTTPException(400, "Indique pelo menos um alvo.")
+    if len(targets) > 50:
+        raise HTTPException(400, "No máximo 50 alvos por análise.")
+    return targets
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    return INDEX.read_text(encoding="utf-8")
+
+
+@app.get("/api/meta")
+def meta() -> dict[str, Any]:
+    return {"version": __version__, "modules": MODULES, "report_sections": REPORT_SECTIONS,
+            "flows": all_flows(), "settings": _public_settings()}
+
+
+# ---- análises -------------------------------------------------------------
+@app.post("/api/scans")
+def start_scan(payload: dict = Body(...)) -> dict[str, Any]:
+    if not payload.get("authorized"):
+        raise HTTPException(400, "Confirme que tem autorização para analisar estes alvos.")
+    config = config_for(_parse_targets(payload.get("targets")), payload.get("flow"))
+    return {"job_id": jobs.start(config)}
+
+
+@app.get("/api/jobs")
+def list_jobs() -> list[dict[str, Any]]:
+    return jobs.list()
+
+
+@app.get("/api/results")
+def results() -> list[dict[str, Any]]:
+    return storage.list_results()
+
+
+@app.get("/api/results/{scan_id}")
+def result(scan_id: str) -> dict[str, Any]:
+    r = storage.load_result(scan_id)
+    if not r:
+        raise HTTPException(404, "Análise não encontrada.")
+    return r
+
+
+@app.delete("/api/results/{scan_id}")
+def remove_result(scan_id: str) -> dict[str, bool]:
+    return {"deleted": storage.delete_result(scan_id)}
+
+
+@app.get("/api/results/{scan_id}/report.{fmt}")
+def report(scan_id: str, fmt: str, download: int = 0):
+    r = storage.load_result(scan_id)
+    if not r:
+        raise HTTPException(404, "Análise não encontrada.")
+    settings = storage.load_settings()
+    options, org = settings["report"], settings.get("organization", "")
+    name = f"footprint-{r['scan_id']}.{fmt}"
+    disp = {"Content-Disposition": f'{"attachment" if download else "inline"}; filename="{name}"'}
+    if fmt == "html":
+        return HTMLResponse(builder.render_html(r, options, org), headers=disp if download else None)
+    if fmt == "md":
+        return PlainTextResponse(builder.render_markdown(r, options, org), headers=disp, media_type="text/markdown; charset=utf-8")
+    if fmt == "json":
+        return Response(builder.render_json(r, options), headers=disp, media_type="application/json")
+    if fmt == "pdf":
+        path = storage.REPORTS_DIR / f"{r['scan_id']}.pdf"
+        builder.render_pdf(r, options, path, org)
+        return FileResponse(path, media_type="application/pdf", headers=disp)
+    raise HTTPException(400, "Formato desconhecido.")
+
+
+@app.post("/api/results/{scan_id}/email")
+def email_result(scan_id: str, payload: dict = Body(default={})) -> dict[str, Any]:
+    r = storage.load_result(scan_id)
+    if not r:
+        raise HTTPException(404, "Análise não encontrada.")
+    settings = storage.load_settings()
+    options = settings["report"]
+    paths = builder.generate_reports(r, options, settings.get("organization", ""))
+    try:
+        sent = send_report(settings["smtp"], payload.get("to") or options.get("email_to", ""), r, list(paths.values()))
+    except MailError as exc:
+        raise HTTPException(400, str(exc))
+    return {"sent": sent}
+
+
+@app.get("/api/export")
+def export_all() -> Response:
+    import json
+    data = {"results": [storage.load_result(r["scan_id"]) for r in storage.list_results()],
+            "schedules": storage.load_schedules()}
+    return Response(json.dumps(data, ensure_ascii=False), media_type="application/json",
+                    headers={"Content-Disposition": 'attachment; filename="footprint-export.json"'})
+
+
+@app.post("/api/import")
+def import_all(payload: dict = Body(...)) -> dict[str, int]:
+    n = 0
+    for r in payload.get("results", []):
+        if isinstance(r, dict) and re.fullmatch(r"[\w-]{1,40}", str(r.get("scan_id", ""))) and isinstance(r.get("targets"), list):
+            storage.update_result(r)
+            n += 1
+    return {"imported": n}
+
+
+# ---- fluxos ---------------------------------------------------------------
+@app.put("/api/flows/{key}")
+def save_flow(key: str, payload: dict = Body(...)) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-z0-9-]{1,30}", key):
+        raise HTTPException(400, "O identificador só pode ter letras minúsculas, números e hifens.")
+    if all_flows().get(key, {}).get("builtin"):
+        raise HTTPException(400, "Os fluxos de origem não podem ser alterados; guarde com outro nome.")
+    modules = [m for m in payload.get("modules", []) if m in MODULES]
+    if not modules:
+        raise HTTPException(400, "Escolha pelo menos um passo.")
+    s = storage.load_settings()
+    s["flows"][key] = {"label": str(payload.get("label") or key)[:60], "description": str(payload.get("description", ""))[:200],
+                       "modules": modules, "crawl_depth": max(0, min(5, int(payload.get("crawl_depth", 2)))),
+                       "crawl_max_pages": max(1, min(500, int(payload.get("crawl_max_pages", 40)))),
+                       "render_js": bool(payload.get("render_js"))}
+    storage.save_settings(s)
+    return s["flows"][key]
+
+
+@app.delete("/api/flows/{key}")
+def delete_flow(key: str) -> dict[str, bool]:
+    s = storage.load_settings()
+    existed = s["flows"].pop(key, None) is not None
+    if s.get("default_flow") == key:
+        s["default_flow"] = "completo"
+    storage.save_settings(s)
+    return {"deleted": existed}
+
+
+@app.post("/api/flows/{key}/default")
+def set_default_flow(key: str) -> dict[str, str]:
+    if key not in all_flows():
+        raise HTTPException(404, "Fluxo não encontrado.")
+    s = storage.load_settings()
+    s["default_flow"] = key
+    storage.save_settings(s)
+    return {"default_flow": key}
+
+
+# ---- agendamentos ---------------------------------------------------------
+@app.get("/api/schedules")
+def schedules() -> list[dict[str, Any]]:
+    nxt = scheduler.next_runs()
+    return [{**i, "description": describe(i), "next_run": nxt.get(i["id"])} for i in storage.load_schedules()]
+
+
+@app.post("/api/schedules")
+def save_schedule(payload: dict = Body(...)) -> dict[str, Any]:
+    if not payload.get("authorized"):
+        raise HTTPException(400, "Confirme que tem autorização para analisar estes alvos.")
+    payload["targets"] = _parse_targets(payload.get("targets"))
+    try:
+        item = storage.upsert_schedule(validate(payload))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    scheduler.reload()
+    return item
+
+
+@app.post("/api/schedules/{schedule_id}/toggle")
+def toggle_schedule(schedule_id: str) -> dict[str, Any]:
+    item = next((i for i in storage.load_schedules() if i["id"] == schedule_id), None)
+    if not item:
+        raise HTTPException(404, "Rotina não encontrada.")
+    item["enabled"] = not item.get("enabled", True)
+    storage.upsert_schedule(item)
+    scheduler.reload()
+    return item
+
+
+@app.post("/api/schedules/{schedule_id}/run")
+def run_now(schedule_id: str) -> dict[str, Any]:
+    job_id = run_schedule(schedule_id)
+    if not job_id:
+        raise HTTPException(404, "Rotina não encontrada.")
+    return {"job_id": job_id}
+
+
+@app.delete("/api/schedules/{schedule_id}")
+def remove_schedule(schedule_id: str) -> dict[str, bool]:
+    deleted = storage.delete_schedule(schedule_id)
+    scheduler.reload()
+    return {"deleted": deleted}
+
+
+# ---- definições -----------------------------------------------------------
+@app.put("/api/settings")
+def save_settings(payload: dict = Body(...)) -> dict[str, Any]:
+    s = storage.load_settings()
+    if "report" in payload:
+        rep = payload["report"]
+        s["report"] = {
+            "sections": [x for x in rep.get("sections", []) if x in REPORT_SECTIONS],
+            "formats": [x for x in rep.get("formats", []) if x in ("pdf", "html", "md", "json")] or ["pdf"],
+            "email_enabled": bool(rep.get("email_enabled")),
+            "email_to": str(rep.get("email_to", ""))[:500],
+            "min_severity": rep.get("min_severity") if rep.get("min_severity") in ("alta", "media", "baixa") else "baixa",
+        }
+        if s["report"]["email_enabled"] and not s["report"]["email_to"].strip():
+            raise HTTPException(400, "Indique o endereço para onde enviar o relatório.")
+    if "smtp" in payload:
+        new = payload["smtp"]
+        password = new.get("password", "")
+        s["smtp"] = {"host": str(new.get("host", "")).strip(), "port": int(new.get("port") or 587),
+                     "username": str(new.get("username", "")).strip(), "sender": str(new.get("sender", "")).strip(),
+                     "security": new.get("security") if new.get("security") in ("starttls", "ssl", "none") else "starttls",
+                     "password": s["smtp"].get("password", "") if password == MASK else password}
+    if "organization" in payload:
+        s["organization"] = str(payload["organization"])[:120]
+    storage.save_settings(s)
+    return _public_settings()
+
+
+@app.post("/api/settings/test-email")
+def test_email(payload: dict = Body(default={})) -> dict[str, Any]:
+    s = storage.load_settings()
+    fake = {"scan_id": "teste", "started_at": "-", "finished_at": "-", "targets": []}
+    try:
+        return {"sent": send_report(s["smtp"], payload.get("to") or s["report"].get("email_to", ""), fake, [])}
+    except MailError as exc:
+        raise HTTPException(400, str(exc))
+
+
+# ---- análise de e-mail ----------------------------------------------------
+@app.post("/api/email-analysis")
+async def email_analysis(request: Request) -> dict[str, Any]:
+    geo = request.query_params.get("geo", "1") == "1"
+    raw = await request.body()   # o browser le o .eml e envia o texto; nada e guardado no servidor
+    if not raw or len(raw) > 25 * 1024 * 1024:
+        raise HTTPException(400, "Cole o cabeçalho ou escolha um ficheiro .eml (até 25 MB).")
+    return await analyze_email(raw, geo=geo)
+
+
+@app.exception_handler(ValueError)
+async def value_error(_request: Request, exc: ValueError):
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+def serve(port: int = 8765, open_browser: bool = True) -> None:
+    import uvicorn
+    url = f"http://127.0.0.1:{port}"
+    print(f"Footprinting Helper {__version__}: interface em {url}  (Ctrl+C para parar)")
+    if open_browser:
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")

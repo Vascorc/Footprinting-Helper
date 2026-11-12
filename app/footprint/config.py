@@ -1,0 +1,105 @@
+"""Configuração, modelos de dados e fluxos de procura (presets)."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import Any
+
+# Diretoria de dados (resultados, agendamentos, configuração de e-mail).
+DATA_DIR = Path(os.environ.get("FOOTPRINT_DATA", Path(__file__).resolve().parent.parent / "data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+RESULTS_DIR = DATA_DIR / "results"
+RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+# Identificação honesta do cliente (não escondemos que somos uma ferramenta).
+USER_AGENT = f"FootprintDefensiveScanner/1.0 (+autoavaliacao autorizada)"
+DEFAULT_TIMEOUT = 15.0
+DEFAULT_MAX_CONCURRENCY = 20
+
+
+# Módulos de análise disponíveis. A chave e o identificador usado no CLI/GUI/presets.
+MODULES: dict[str, str] = {
+    "http": "Cabeçalhos HTTP, redirecionamentos, IP do servidor e cabeçalhos de segurança",
+    "tech": "Deteção de tecnologias (servidor, linguagem, framework, CMS, CDN, WAF, JS)",
+    "source": "Código-fonte: meta, comentários, e-mails, telefones, formulários, scripts, cookies",
+    "urls": "URLs e ficheiros: diretorias, parâmetros, endpoints, subdomínios, ficheiros sensíveis",
+    "crawler": "Crawler/spider: percorre o site e lê metadados de documentos (PDF/Office)",
+    "dns": "DNS: registos, servidores de nomes e teste de transferência de zona (AXFR)",
+    "active": "Verificação ativa: robots.txt, sitemap.xml, security.txt, humans.txt, página 404",
+}
+
+# Fluxos de procura predefinidos. O utilizador pode partir destes e ajustar na GUI.
+PRESETS: dict[str, dict[str, Any]] = {
+    "completo": {
+        "label": "Completo (recomendado)",
+        "description": "Executa todos os módulos. Footprinting defensivo completo.",
+        "modules": list(MODULES.keys()),
+        "crawl_depth": 2,
+        "crawl_max_pages": 40,
+    },
+    "rapido": {
+        "label": "Rápido",
+        "description": "Só análise passiva do site e tecnologias. Sem crawler nem DNS.",
+        "modules": ["http", "tech", "source", "active"],
+        "crawl_depth": 0,
+        "crawl_max_pages": 1,
+    },
+    "dns-infra": {
+        "label": "DNS e infraestrutura",
+        "description": "Foco em DNS, transferência de zona e cabeçalhos do servidor.",
+        "modules": ["dns", "http", "active"],
+        "crawl_depth": 0,
+        "crawl_max_pages": 1,
+    },
+    "exposicao-dados": {
+        "label": "Exposição de dados",
+        "description": "Procura e-mails, nomes, telefones, ficheiros e metadados expostos.",
+        "modules": ["source", "urls", "crawler"],
+        "crawl_depth": 2,
+        "crawl_max_pages": 60,
+    },
+}
+
+# Campos que podem entrar no relatório (página de seleção do relatório).
+REPORT_SECTIONS: dict[str, str] = {
+    "resumo": "Resumo executivo e pontuação de exposição",
+    "http": "Cabeçalhos HTTP e cadeia de redirecionamentos",
+    "seguranca": "Avaliação dos cabeçalhos de segurança",
+    "tech": "Tecnologias detetadas",
+    "source": "Informação do código-fonte (e-mails, nomes, comentários...)",
+    "urls": "URLs, parâmetros e ficheiros",
+    "crawler": "Resultados do crawler e metadados de documentos",
+    "dns": "Registos DNS e transferência de zona",
+    "active": "Verificação ativa de ficheiros do servidor",
+    "metodologia": "Metodologia e âmbito da análise",
+}
+
+
+@dataclass
+class ScanConfig:
+    """Define o que vai ser analisado e como."""
+    targets: list[str]
+    modules: list[str] = field(default_factory=lambda: list(MODULES.keys()))
+    preset: str = "completo"
+    crawl_depth: int = 2
+    crawl_max_pages: int = 40
+    render_js: bool = False
+    timeout: float = DEFAULT_TIMEOUT
+    max_concurrency: int = DEFAULT_MAX_CONCURRENCY
+
+    @classmethod
+    def from_preset(cls, targets: list[str], preset: str = "completo", **overrides: Any) -> "ScanConfig":
+        p = PRESETS.get(preset, PRESETS["completo"])
+        base = dict(
+            targets=targets,
+            modules=list(p["modules"]),
+            preset=preset,
+            crawl_depth=p.get("crawl_depth", 2),
+            crawl_max_pages=p.get("crawl_max_pages", 40),
+        )
+        base.update(overrides)
+        return cls(**base)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)

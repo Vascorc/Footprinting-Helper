@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Footprinting Helper</title>
+<style>
+:root{--bg:#f4f6f8;--card:#fff;--ink:#18222d;--muted:#5c6b7a;--line:#dde2e8;--accent:#1f5fa8;--accent-ink:#fff;--soft:#eaf1f9;--alta:#b42318;--media:#b54708;--baixa:#2f6b3a}
+:root[data-theme="dark"]{--bg:#11151a;--card:#1a2028;--ink:#e7ebf0;--muted:#9aa6b3;--line:#2b3440;--accent:#5b9fe6;--accent-ink:#0b1622;--soft:#1f2b3a;--alta:#f97066;--media:#fdb022;--baixa:#6fcf82}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+header{display:flex;align-items:center;gap:12px;padding:12px 20px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+header h1{font-size:18px;margin:0}header .v{color:var(--muted);font-size:12px}header .sp{flex:1}
+nav{display:flex;gap:2px;padding:0 14px;background:var(--card);border-bottom:1px solid var(--line);overflow-x:auto}
+nav button{border:0;background:none;color:var(--muted);padding:11px 13px;font:inherit;cursor:pointer;border-bottom:3px solid transparent;white-space:nowrap}
+nav button.on{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
+main{max-width:1080px;margin:0 auto;padding:20px 16px 60px}
+section{display:none}section.on{display:block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px;margin-bottom:16px}
+.card h2{font-size:16px;margin:0 0 4px}.hint{color:var(--muted);font-size:13.5px;margin:0 0 12px}
+label{display:block;font-weight:600;font-size:13.5px;margin:12px 0 4px}
+input[type=text],input[type=email],input[type=password],input[type=number],input[type=time],input[type=date],select,textarea{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--ink);font:inherit}
+textarea{min-height:90px;resize:vertical;font-family:ui-monospace,Consolas,monospace;font-size:13.5px}
+.row{display:flex;gap:12px;flex-wrap:wrap}.row>div{flex:1;min-width:150px}
+.chk{display:flex;gap:8px;align-items:flex-start;font-weight:400;margin:7px 0;font-size:14.5px}.chk input{margin-top:4px}
+.chk small{display:block;color:var(--muted)}
+button.b{background:var(--accent);color:var(--accent-ink);border:0;border-radius:7px;padding:9px 16px;font:inherit;font-weight:600;cursor:pointer}
+button.s{background:none;color:var(--accent);border:1px solid var(--line);border-radius:7px;padding:5px 10px;font:inherit;font-size:13.5px;cursor:pointer}
+button.d{color:var(--alta)}button:disabled{opacity:.5;cursor:default}
+.acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;align-items:center}
+.tw{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px 9px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
+th{color:var(--muted);font-size:12.5px;text-transform:uppercase;letter-spacing:.03em;white-space:nowrap}
+.sev{font-weight:700;white-space:nowrap}.sev.alta{color:var(--alta)}.sev.media{color:var(--media)}.sev.baixa{color:var(--baixa)}
+.pill{display:inline-block;background:var(--soft);border-radius:20px;padding:1px 9px;font-size:12.5px;margin:1px 2px 1px 0}
+.flow{border:1px solid var(--line);border-radius:8px;padding:11px 13px;margin:8px 0;cursor:pointer}
+.flow.sel{border-color:var(--accent);background:var(--soft)}.flow b{display:block}
+.steps{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.empty{color:var(--muted);padding:14px 0}.msg{font-size:14px}.msg.err{color:var(--alta)}.msg.ok{color:var(--baixa)}
+.score{font-size:30px;font-weight:700}.kpis{display:flex;gap:26px;flex-wrap:wrap;align-items:center}
+iframe{width:100%;height:70vh;border:1px solid var(--line);border-radius:8px;background:#fff}
+.days{display:flex;gap:6px;flex-wrap:wrap}.days label{margin:0;font-weight:400;border:1px solid var(--line);border-radius:7px;padding:5px 10px;cursor:pointer}
+.days input{display:none}.days label:has(input:checked){background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:10px;overflow:auto;font-size:12.5px;max-height:220px;margin:8px 0 0}
+.spin{display:inline-block;width:12px;height:12px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:r 1s linear infinite;vertical-align:-1px;margin-right:6px}
+@keyframes r{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+<header><h1>Footprinting Helper</h1><span class="v" id="ver"></span><span class="sp"></span>
+<button class="s" id="theme" title="Tema claro ou escuro">Tema</button></header>
+<nav id="nav"></nav>
+<main>
+
+<section id="t-analisar">
+  <div class="card">
+    <h2>Nova análise</h2>
+    <p class="hint">Indique os sites ou domínios da sua organização. A análise corre em segundo plano; pode mudar de separador.</p>
+    <label for="targets">Alvos (um por linha)</label>
+    <textarea id="targets" placeholder="exemplo.pt&#10;loja.exemplo.pt"></textarea>
+    <label>Fluxo de procura</label>
+    <div id="flow-pick"></div>
+    <label class="chk"><input type="checkbox" id="auth"><span>Confirmo que estes sistemas são da minha organização ou que tenho autorização escrita para os analisar.</span></label>
+    <div class="acts"><button class="b" id="go">Iniciar análise</button><span class="msg" id="go-msg"></span></div>
+  </div>
+  <div class="card"><h2>Em segundo plano</h2><div id="jobs"><div class="empty">Nenhuma análise a correr.</div></div></div>
+</section>
+
+<section id="t-fluxo">
+  <div class="card">
+    <h2>Fluxos de procura</h2>
+    <p class="hint">Um fluxo define que passos a análise executa. O predefinido é usado quando não escolhe outro, incluindo na linha de comandos.</p>
+    <div id="flow-list"></div>
+  </div>
+  <div class="card">
+    <h2 id="fe-title">Criar um fluxo</h2>
+    <p class="hint">Escolha os passos e os limites do crawler. Para alterar um fluxo de origem, guarde-o com outro nome.</p>
+    <div class="row"><div><label for="fe-key">Identificador</label><input type="text" id="fe-key" placeholder="o-meu-fluxo"></div>
+    <div><label for="fe-label">Nome</label><input type="text" id="fe-label" placeholder="O meu fluxo"></div></div>
+    <label>Passos</label><div id="fe-mods"></div>
+    <div class="row"><div><label for="fe-depth">Profundidade do crawler</label><input type="number" id="fe-depth" min="0" max="5" value="2"></div>
+    <div><label for="fe-pages">Máximo de páginas</label><input type="number" id="fe-pages" min="1" max="500" value="40"></div></div>
+    <label class="chk"><input type="checkbox" id="fe-js"><span>Renderizar JavaScript no crawler<small>Mais lento. Requer o Playwright instalado.</small></span></label>
+    <div class="acts"><button class="b" id="fe-save">Guardar fluxo</button><span class="msg" id="fe-msg"></span></div>
+  </div>
+</section>
+
+<section id="t-agenda">
+  <div class="card">
+    <h2>Agendar uma análise</h2>
+    <p class="hint">As rotinas correm enquanto esta aplicação (ou <code>footprint daemon</code>) estiver aberta. No fim é gerado o relatório, e enviado por e-mail se o tiver ativado no separador Relatório.</p>
+    <div class="row"><div><label for="sc-name">Nome</label><input type="text" id="sc-name" placeholder="Análise semanal"></div>
+    <div><label for="sc-flow">Fluxo</label><select id="sc-flow"></select></div></div>
+    <label for="sc-targets">Alvos (um por linha)</label><textarea id="sc-targets" placeholder="exemplo.pt"></textarea>
+    <div class="row">
+      <div><label for="sc-kind">Repetição</label><select id="sc-kind">
+        <option value="weekly">Todas as semanas</option><option value="daily">Todos os dias</option>
+        <option value="monthly">Todos os meses</option><option value="once">Só uma vez</option></select></div>
+      <div><label for="sc-time">Hora</label><input type="time" id="sc-time" value="20:00"></div>
+      <div id="sc-date-w" hidden><label for="sc-date">Data</label><input type="date" id="sc-date"></div>
+      <div id="sc-day-w" hidden><label for="sc-day">Dia do mês</label><input type="number" id="sc-day" min="1" max="28" value="1"></div>
+    </div>
+    <div id="sc-days-w"><label>Dias da semana</label><div class="days" id="sc-days"></div></div>
+    <label class="chk"><input type="checkbox" id="sc-auth"><span>Confirmo que tenho autorização para analisar estes sistemas de forma recorrente.</span></label>
+    <div class="acts"><button class="b" id="sc-save">Guardar rotina</button><span class="msg" id="sc-msg"></span></div>
+  </div>
+  <div class="card"><h2>Rotinas</h2><div id="sc-list"></div></div>
+</section>
+
+<section id="t-relatorio">
+  <div class="card">
+    <h2>O que entra no relatório</h2>
+    <p class="hint">Estas escolhas aplicam-se a todos os relatórios: os das análises manuais, os das rotinas e os que descarrega nos Resultados.</p>
+    <div id="rp-sections"></div>
+    <div class="row"><div><label for="rp-sev">Gravidade mínima dos achados</label><select id="rp-sev">
+      <option value="baixa">Todos (alta, média e baixa)</option><option value="media">Média e alta</option><option value="alta">Só alta</option></select></div>
+    <div><label>Formatos gerados no fim de cada análise</label><div class="days" id="rp-formats"></div></div></div>
+  </div>
+  <div class="card">
+    <h2>Envio por e-mail</h2>
+    <label class="chk"><input type="checkbox" id="rp-mail"><span>Enviar o relatório por e-mail quando o footprinting acabar</span></label>
+    <label for="rp-to">Destinatários (separados por vírgulas)</label><input type="text" id="rp-to" placeholder="seguranca@exemplo.pt">
+    <p class="hint" id="rp-smtp-hint" style="margin-top:8px"></p>
+    <div class="acts"><button class="b" id="rp-save">Guardar</button><span class="msg" id="rp-msg"></span></div>
+  </div>
+</section>
+
+<section id="t-resultados">
+  <div class="card" id="res-list-card">
+    <h2>Análises guardadas</h2>
+    <div class="acts" style="margin:0 0 10px"><a class="s" style="text-decoration:none" href="/api/export"><button class="s">Exportar tudo (JSON)</button></a>
+    <button class="s" id="imp-btn">Importar</button><input type="file" id="imp-file" accept=".json" hidden><span class="msg" id="imp-msg"></span></div>
+    <div id="res-list"></div>
+  </div>
+  <div id="res-detail" hidden></div>
+</section>
+
+<section id="t-email">
+  <div class="card">
+    <h2>Analisar um e-mail</h2>
+    <p class="hint">Cole o cabeçalho completo da mensagem ou escolha um ficheiro .eml. A mensagem não é guardada.</p>
+    <textarea id="em-text" style="min-height:150px" placeholder="Received: from ..."></textarea>
+    <label class="chk"><input type="checkbox" id="em-geo" checked><span>Geolocalizar o IP de origem<small>Envia só o IP ao serviço externo ipwho.is.</small></span></label>
+    <div class="acts"><button class="b" id="em-go">Analisar</button><button class="s" id="em-pick">Escolher ficheiro .eml</button>
+    <input type="file" id="em-file" accept=".eml,.txt" hidden><span class="msg" id="em-msg"></span></div>
+  </div>
+  <div id="em-out"></div>
+</section>
+
+<section id="t-definicoes">
+  <div class="card">
+    <h2>Organização</h2>
+    <label for="st-org">Nome que aparece na capa dos relatórios</label><input type="text" id="st-org">
+  </div>
+  <div class="card">
+    <h2>Servidor de e-mail (SMTP)</h2>
+    <p class="hint">Necessário para enviar relatórios. No Gmail e no Outlook use uma palavra-passe de aplicação, não a da conta. A palavra-passe fica guardada só neste computador, em <code>data/settings.json</code>.</p>
+    <div class="row"><div><label for="st-host">Servidor</label><input type="text" id="st-host" placeholder="smtp.gmail.com"></div>
+    <div><label for="st-port">Porta</label><input type="number" id="st-port" value="587"></div>
+    <div><label for="st-sec">Segurança</label><select id="st-sec"><option value="starttls">STARTTLS</option><option value="ssl">SSL/TLS</option><option value="none">Nenhuma</option></select></div></div>
+    <div class="row"><div><label for="st-user">Utilizador</label><input type="text" id="st-user" autocomplete="off"></div>
+    <div><label for="st-pass">Palavra-passe</label><input type="password" id="st-pass" autocomplete="new-password"></div></div>
+    <label for="st-from">Remetente</label><input type="email" id="st-from" placeholder="footprint@exemplo.pt">
+    <div class="acts"><button class="b" id="st-save">Guardar</button><button class="s" id="st-test">Enviar e-mail de teste</button><span class="msg" id="st-msg"></span></div>
+  </div>
+</section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const TABS = [["analisar","Analisar"],["fluxo","Fluxo de procura"],["agenda","Agendamento"],["relatorio","Relatório"],["resultados","Resultados"],["email","Analisar e-mail"],["definicoes","Definições"]];
+const DAYS = ["Seg","Ter","Qua","Qui","Sex","Sáb","Dom"];
+const SEV = {alta:"Alta", media:"Média", baixa:"Baixa"};
+let META = null, pickedFlow = null, seenDone = new Set(), firstJobs = true;
+
+async function api(path, method = "GET", body) {
+  const opt = {method, headers: {}};
+  if (body !== undefined) {
+    if (typeof body === "string") { opt.body = body; opt.headers["Content-Type"] = "text/plain"; }
+    else { opt.body = JSON.stringify(body); opt.headers["Content-Type"] = "application/json"; }
+  }
+  const r = await fetch(path, opt);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || "Erro " + r.status);
+  return data;
+}
+function say(id, text, ok) { const el = $(id); el.textContent = text; el.className = "msg " + (ok ? "ok" : "err"); if (ok) setTimeout(() => { if (el.textContent === text) el.textContent = ""; }, 4000); }
+
+function show(tab) {
+  TABS.forEach(([k]) => { $("t-" + k).classList.toggle("on", k === tab); $("n-" + k).classList.toggle("on", k === tab); });
+  location.hash = tab;
+  if (tab === "resultados") loadResults();
+  if (tab === "agenda") loadSchedules();
+}
+
+// ---------- tema
+const theme = localStorage.getItem("fp-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+document.documentElement.dataset.theme = theme;
+$("theme").onclick = () => { const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = t; localStorage.setItem("fp-theme", t); };
+
+// ---------- fluxos
+function flowSteps(f) { return '<div class="steps">' + f.modules.map(m => `<span class="pill">${esc(m)}</span>`).join("") + "</div>"; }
+function renderFlows() {
+  const def = META.settings.default_flow;
+  if (!pickedFlow || !META.flows[pickedFlow]) pickedFlow = def;
+  $("flow-pick").innerHTML = Object.entries(META.flows).map(([k, f]) =>
+    `<div class="flow ${k === pickedFlow ? "sel" : ""}" data-k="${esc(k)}"><b>${esc(f.label || k)}${k === def ? " · predefinido" : ""}</b><span class="hint">${esc(f.description || "")}</span>${flowSteps(f)}</div>`).join("");
+  $("flow-pick").querySelectorAll(".flow").forEach(el => el.onclick = () => { pickedFlow = el.dataset.k; renderFlows(); });
+  $("flow-list").innerHTML = '<div class="tw"><table><tr><th>Fluxo</th><th>Passos</th><th>Crawler</th><th></th></tr>' + Object.entries(META.flows).map(([k, f]) =>
+    `<tr><td><b>${esc(f.label || k)}</b><br><span class="hint">${esc(k)}${k === def ? " · predefinido" : ""}${f.builtin ? " · de origem" : ""}</span></td>
+     <td>${flowSteps(f)}</td><td>prof. ${esc(f.crawl_depth)}, ${esc(f.crawl_max_pages)} pág.${f.render_js ? ", JS" : ""}</td>
+     <td style="white-space:nowrap">${k === def ? "" : `<button class="s" data-def="${esc(k)}">Tornar predefinido</button> `}
+     <button class="s" data-edit="${esc(k)}">${f.builtin ? "Duplicar" : "Editar"}</button>${f.builtin ? "" : ` <button class="s d" data-del="${esc(k)}">Apagar</button>`}</td></tr>`).join("") + "</table></div>";
+  $("flow-list").querySelectorAll("[data-def]").forEach(b => b.onclick = async () => { await api(`/api/flows/${b.dataset.def}/default`, "POST"); await loadMeta(); });
+  $("flow-list").querySelectorAll("[data-del]").forEach(b => b.onclick = async () => { if (confirm("Apagar este fluxo?")) { await api(`/api/flows/${b.dataset.del}`, "DELETE"); await loadMeta(); } });
+  $("flow-list").querySelectorAll("[data-edit]").forEach(b => b.onclick = () => editFlow(b.dataset.edit));
+  $("sc-flow").innerHTML = Object.entries(META.flows).map(([k, f]) => `<option value="${esc(k)}" ${k === def ? "selected" : ""}>${esc(f.label || k)}</option>`).join("");
+}
+function editFlow(k) {
+  const f = META.flows[k];
+  $("fe-key").value = f.builtin ? k + "-2" : k; $("fe-label").value = (f.label || k) + (f.builtin ? " (cópia)" : "");
+  $("fe-depth").value = f.crawl_depth; $("fe-pages").value = f.crawl_max_pages; $("fe-js").checked = !!f.render_js;
+  document.querySelectorAll("#fe-mods input").forEach(i => i.checked = f.modules.includes(i.value));
+  $("fe-title").textContent = f.builtin ? "Criar um fluxo a partir de " + (f.label || k) : "Editar fluxo";
+  $("fe-title").scrollIntoView({behavior: "smooth"});
+}
+$("fe-save").onclick = async () => {
+  try {
+    const key = $("fe-key").value.trim();
+    await api("/api/flows/" + encodeURIComponent(key), "PUT", {label: $("fe-label").value, modules: [...document.querySelectorAll("#fe-mods input:checked")].map(i => i.value),
+      crawl_depth: +$("fe-depth").value, crawl_max_pages: +$("fe-pages").value, render_js: $("fe-js").checked});
+    await loadMeta(); say("fe-msg", "Fluxo guardado.", true);
+  } catch (e) { say("fe-msg", e.message); }
+};
+
+// ---------- analisar e jobs
+$("go").onclick = async () => {
+  try {
+    await api("/api/scans", "POST", {targets: $("targets").value, flow: pickedFlow, authorized: $("auth").checked});
+    say("go-msg", "Análise iniciada em segundo plano.", true); pollJobs();
+  } catch (e) { say("go-msg", e.message); }
+};
+async function pollJobs() {
+  let list = [];
+  try { list = await api("/api/jobs"); } catch (e) { return; }
+  if (!list.length) return;
+  $("jobs").innerHTML = '<div class="tw"><table><tr><th>Início</th><th>Alvos</th><th>Estado</th><th></th></tr>' + list.map(j => {
+    const running = j.status === "a correr";
+    const prog = Object.entries(j.progress).map(([t, m]) => `${esc(t)}: ${esc(m)}`).join("<br>");
+    const mail = j.email ? (j.email.sent ? " · e-mail enviado" : " · e-mail falhou: " + esc(j.email.error)) : "";
+    return `<tr><td>${esc(j.started_at.replace("T", " "))}${j.schedule ? `<br><span class="hint">rotina: ${esc(j.schedule)}</span>` : ""}</td>
+      <td>${j.targets.map(esc).join("<br>")}</td>
+      <td>${running ? '<span class="spin"></span>' : ""}${esc(j.status)}${esc(j.error ? ": " + j.error : "")}${mail}${running ? `<br><span class="hint">${prog}</span>` : ""}</td>
+      <td>${j.scan_id ? `<button class="s" data-open="${esc(j.scan_id)}">Ver resultado</button>` : ""}</td></tr>`; }).join("") + "</table></div>";
+  $("jobs").querySelectorAll("[data-open]").forEach(b => b.onclick = () => { show("resultados"); openResult(b.dataset.open); });
+  list.forEach(j => { if (j.status !== "a correr" && !seenDone.has(j.id)) { seenDone.add(j.id); if (!firstJobs && $("t-resultados").classList.contains("on")) loadResults(); } });
+  firstJobs = false;
+}
+setInterval(pollJobs, 1500);
+
+// ---------- agendamento
+function scKind() { const k = $("sc-kind").value; $("sc-days-w").hidden = k !== "weekly"; $("sc-date-w").hidden = k !== "once"; $("sc-day-w").hidden = k !== "monthly"; }
+$("sc-kind").onchange = scKind;
+$("sc-save").onclick = async () => {
+  try {
+    await api("/api/schedules", "POST", {name: $("sc-name").value, targets: $("sc-targets").value, flow: $("sc-flow").value, kind: $("sc-kind").value,
+      time: $("sc-time").value, date: $("sc-date").value, day: +$("sc-day").value, authorized: $("sc-auth").checked,
+      weekdays: [...document.querySelectorAll("#sc-days input:checked")].map(i => +i.value)});
+    say("sc-msg", "Rotina guardada.", true); loadSchedules();
+  } catch (e) { say("sc-msg", e.message); }
+};
+async function loadSchedules() {
+  const list = await api("/api/schedules");
+  $("sc-list").innerHTML = !list.length ? '<div class="empty">Ainda não há rotinas.</div>' :
+    '<div class="tw"><table><tr><th>Rotina</th><th>Quando</th><th>Próxima</th><th>Última</th><th></th></tr>' + list.map(s =>
+    `<tr><td><b>${esc(s.name)}</b><br><span class="hint">${s.targets.map(esc).join(", ")} · fluxo ${esc(s.flow)}</span></td>
+     <td>${esc(s.description)}</td><td>${s.enabled ? esc(s.next_run || "-") : "em pausa"}</td><td>${esc((s.last_run || "-").replace("T", " "))}</td>
+     <td style="white-space:nowrap"><button class="s" data-run="${esc(s.id)}">Correr agora</button> <button class="s" data-tog="${esc(s.id)}">${s.enabled ? "Pausar" : "Retomar"}</button>
+     <button class="s d" data-rm="${esc(s.id)}">Apagar</button></td></tr>`).join("") + "</table></div>";
+  $("sc-list").querySelectorAll("[data-run]").forEach(b => b.onclick = async () => { await api(`/api/schedules/${b.dataset.run}/run`, "POST"); show("analisar"); pollJobs(); });
+  $("sc-list").querySelectorAll("[data-tog]").forEach(b => b.onclick = async () => { await api(`/api/schedules/${b.dataset.tog}/toggle`, "POST"); loadSchedules(); });
+  $("sc-list").querySelectorAll("[data-rm]").forEach(b => b.onclick = async () => { if (confirm("Apagar esta rotina?")) { await api(`/api/schedules/${b.dataset.rm}`, "DELETE"); loadSchedules(); } });
+}
+
+// ---------- relatorio
+function renderReport() {
+  const r = META.settings.report;
+  $("rp-sections").innerHTML = Object.entries(META.report_sections).map(([k, d]) =>
+    `<label class="chk"><input type="checkbox" value="${esc(k)}" ${r.sections.includes(k) ? "checked" : ""}><span>${esc(d)}</span></label>`).join("");
+  $("rp-formats").innerHTML = [["pdf","PDF"],["html","HTML"],["md","Markdown"],["json","JSON"]].map(([k, l]) =>
+    `<label><input type="checkbox" value="${k}" ${r.formats.includes(k) ? "checked" : ""}>${l}</label>`).join("");
+  $("rp-sev").value = r.min_severity; $("rp-mail").checked = r.email_enabled; $("rp-to").value = r.email_to;
+  $("rp-smtp-hint").textContent = META.settings.smtp.host ? "A enviar através de " + META.settings.smtp.host + "." : "Ainda falta configurar o servidor de e-mail no separador Definições.";
+}
+$("rp-save").onclick = async () => {
+  try {
+    await api("/api/settings", "PUT", {report: {sections: [...document.querySelectorAll("#rp-sections input:checked")].map(i => i.value),
+      formats: [...document.querySelectorAll("#rp-formats input:checked")].map(i => i.value), min_severity: $("rp-sev").value,
+      email_enabled: $("rp-mail").checked, email_to: $("rp-to").value}});
+    await loadMeta(); say("rp-msg", "Guardado.", true);
+  } catch (e) { say("rp-msg", e.message); }
+};
+
+// ---------- resultados
+async function loadResults() {
+  const list = await api("/api/results");
+  $("res-list").innerHTML = !list.length ? '<div class="empty">Ainda não há análises. Comece no separador Analisar.</div>' :
+    '<div class="tw"><table><tr><th>Data</th><th>Alvos</th><th>Exposição</th><th>Achados</th><th></th></tr>' + list.map(r =>
+    `<tr><td>${esc((r.started_at || r.scan_id).replace("T", " ").slice(0, 16))}${r.schedule ? `<br><span class="hint">rotina: ${esc(r.schedule)}</span>` : ""}</td>
+     <td>${r.targets.map(esc).join("<br>")}</td><td><span class="sev ${r.score >= 60 ? "alta" : r.score >= 25 ? "media" : "baixa"}">${esc(r.score)}/100</span></td>
+     <td>${esc(r.findings)}</td><td style="white-space:nowrap"><button class="s" data-open="${esc(r.scan_id)}">Abrir</button> <button class="s d" data-rm="${esc(r.scan_id)}">Apagar</button></td></tr>`).join("") + "</table></div>";
+  $("res-list").querySelectorAll("[data-open]").forEach(b => b.onclick = () => openResult(b.dataset.open));
+  $("res-list").querySelectorAll("[data-rm]").forEach(b => b.onclick = async () => { if (confirm("Apagar esta análise e os seus relatórios?")) { await api("/api/results/" + b.dataset.rm, "DELETE"); loadResults(); } });
+}
+async function openResult(id) {
+  const r = await api("/api/results/" + encodeURIComponent(id));
+  const base = "/api/results/" + encodeURIComponent(id) + "/report.";
+  let h = `<div class="card"><div class="acts" style="margin:0 0 12px"><button class="s" id="back">← Voltar à lista</button>
+    <a href="${base}pdf?download=1"><button class="s">PDF</button></a><a href="${base}html" target="_blank" rel="noopener"><button class="s">HTML em separador grande</button></a>
+    <a href="${base}md?download=1"><button class="s">Markdown</button></a><a href="${base}json?download=1"><button class="s">JSON</button></a>
+    <button class="s" id="mail-now">Enviar por e-mail</button><span class="msg" id="res-msg"></span></div>
+    <h2>Análise ${esc(r.scan_id)}</h2><p class="hint">${esc((r.started_at || "").replace("T", " "))} · fluxo ${esc(r.config?.preset)}${r.email ? (r.email.sent ? " · relatório enviado para " + esc(r.email.to.join(", ")) : " · envio falhou: " + esc(r.email.error)) : ""}</p></div>`;
+  for (const t of r.targets) {
+    const s = t.summary;
+    h += `<div class="card"><h2>${esc(t.target)}</h2><div class="kpis"><div><div class="score sev ${esc(s.exposure_level)}">${esc(s.exposure_score)}/100</div><div class="hint">exposição</div></div>
+      <div><b class="sev alta">${esc(s.counts.alta)}</b> alta · <b class="sev media">${esc(s.counts.media)}</b> média · <b class="sev baixa">${esc(s.counts.baixa)}</b> baixa</div>
+      <div class="hint">${esc((t.modules_run || []).join(", "))} · ${esc(t.duration_seconds)} s</div></div>
+      ${Object.entries(t.errors || {}).map(([k, v]) => `<p class="msg err">Erro em ${esc(k)}: ${esc(v)}</p>`).join("")}
+      ${(t.tech?.technologies || []).length ? "<p>" + t.tech.technologies.map(x => `<span class="pill">${esc(x.name)}${x.version ? " " + esc(x.version) : ""}</span>`).join("") + "</p>" : ""}
+      ${s.findings.length ? '<div class="tw"><table><tr><th>Gravidade</th><th>Área</th><th>O que foi encontrado</th><th>Como corrigir</th></tr>' +
+        s.findings.map(f => `<tr><td class="sev ${esc(f.severity)}">${SEV[f.severity]}</td><td>${esc(f.area)}</td><td>${esc(f.text)}</td><td>${esc(f.fix)}</td></tr>`).join("") + "</table></div>" : '<div class="empty">Sem achados.</div>'}</div>`;
+  }
+  h += `<div class="card"><h2>Relatório completo</h2><p class="hint">Com as secções escolhidas no separador Relatório.</p><iframe sandbox src="${base}html" title="Relatório"></iframe></div>`;
+  $("res-detail").innerHTML = h; $("res-detail").hidden = false; $("res-list-card").hidden = true;
+  $("back").onclick = () => { $("res-detail").hidden = true; $("res-list-card").hidden = false; loadResults(); };
+  $("mail-now").onclick = async () => {
+    const to = prompt("Enviar o relatório para:", META.settings.report.email_to || ""); if (!to) return;
+    say("res-msg", "A enviar…", true);
+    try { const x = await api(`/api/results/${encodeURIComponent(id)}/email`, "POST", {to}); say("res-msg", "Enviado para " + x.sent.join(", ") + ".", true); } catch (e) { say("res-msg", e.message); }
+  };
+  window.scrollTo(0, 0);
+}
+$("imp-btn").onclick = () => $("imp-file").click();
+$("imp-file").onchange = async e => {
+  try { const x = await api("/api/import", "POST", JSON.parse(await e.target.files[0].text())); say("imp-msg", x.imported + " análises importadas.", true); loadResults(); }
+  catch (err) { say("imp-msg", "Ficheiro inválido: " + err.message); }
+  e.target.value = "";
+};
+
+// ---------- e-mail
+$("em-pick").onclick = () => $("em-file").click();
+$("em-file").onchange = async e => { $("em-text").value = await e.target.files[0].text(); e.target.value = ""; $("em-go").click(); };
+$("em-go").onclick = async () => {
+  try {
+    if (!$("em-text").value.trim()) throw new Error("Cole o cabeçalho ou escolha um ficheiro.");
+    say("em-msg", "A analisar…", true);
+    const r = await api("/api/email-analysis?geo=" + ($("em-geo").checked ? 1 : 0), "POST", $("em-text").value);
+    $("em-msg").textContent = "";
+    const g = r.geolocation;
+    const row = (a, b) => `<tr><th>${a}</th><td>${b}</td></tr>`;
+    $("em-out").innerHTML = `<div class="card"><h2>Resultado</h2>
+      ${r.alerts.length ? r.alerts.map(a => `<p style="margin:4px 0"><span class="sev ${esc(a.severity)}">${SEV[a.severity]}</span> ${esc(a.text)}</p>`).join("") : '<p class="msg ok">Sem alertas.</p>'}
+      <div class="tw"><table>${row("Remetente", esc(r.from.name) + " &lt;" + esc(r.from.address) + "&gt;")}${row("Assunto", esc(r.subject))}${row("Data", esc(r.date))}
+      ${row("Return-Path", esc(r.return_path || "-"))}${row("Reply-To", esc(r.reply_to || "-"))}${row("IP de origem", esc(r.origin_ip || "-"))}
+      ${row("Localização", g ? (g.error ? esc(g.error) : esc([g.city, g.country].filter(Boolean).join(", ")) + ` (${esc(g.latitude)}, ${esc(g.longitude)}) · ${esc(g.organization || "")} · AS${esc(g.asn || "?")}`) : "-")}
+      ${row("SPF / DKIM / DMARC", esc(r.spf || "-") + " / " + esc(r.dkim || "-") + " / " + esc(r.dmarc || "-"))}${row("Software de envio", esc(r.sending_software || "-"))}
+      ${row("Tracking", `${r.tracking.pixels.length} pixels de abertura, ${r.tracking.redirect_links.length} links de redirecionamento${r.tracking.services.length ? ", serviços: " + r.tracking.services.map(esc).join(", ") : ""}`)}</table></div>
+      <h2 style="margin-top:16px">Percurso</h2><div class="tw"><table><tr><th>#</th><th>De</th><th>Para</th><th>IP</th><th>Hora</th><th>Atraso</th></tr>
+      ${r.hops.map((x, i) => `<tr><td>${i + 1}</td><td>${esc(x.from || "?")}</td><td>${esc(x.by || "?")}</td><td>${esc(x.ip || "")}</td><td>${esc((x.time || "").replace("T", " "))}</td><td>${x.delay_seconds == null ? "" : esc(x.delay_seconds) + " s"}</td></tr>`).join("")}</table></div>
+      <div class="acts"><button class="s" id="em-json">Exportar JSON</button></div></div>`;
+    $("em-json").onclick = () => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(r, null, 2)], {type: "application/json"})); a.download = "analise-email.json"; a.click(); };
+  } catch (e) { say("em-msg", e.message); }
+};
+
+// ---------- definicoes
+function renderSettings() {
+  const s = META.settings;
+  $("st-org").value = s.organization || ""; $("st-host").value = s.smtp.host; $("st-port").value = s.smtp.port; $("st-sec").value = s.smtp.security;
+  $("st-user").value = s.smtp.username; $("st-pass").value = s.smtp.password; $("st-from").value = s.smtp.sender;
+}
+$("st-save").onclick = async () => {
+  try {
+    await api("/api/settings", "PUT", {organization: $("st-org").value, smtp: {host: $("st-host").value, port: +$("st-port").value, security: $("st-sec").value,
+      username: $("st-user").value, password: $("st-pass").value, sender: $("st-from").value}});
+    await loadMeta(); say("st-msg", "Guardado.", true);
+  } catch (e) { say("st-msg", e.message); }
+};
+$("st-test").onclick = async () => {
+  const to = prompt("Enviar o e-mail de teste para:", META.settings.report.email_to || $("st-from").value); if (!to) return;
+  say("st-msg", "A enviar…", true);
+  try { await api("/api/settings/test-email", "POST", {to}); say("st-msg", "E-mail de teste enviado.", true); } catch (e) { say("st-msg", e.message); }
+};
+
+// ---------- arranque
+async function loadMeta() { META = await api("/api/meta"); renderFlows(); renderReport(); renderSettings(); }
+(async () => {
+  $("nav").innerHTML = TABS.map(([k, l]) => `<button id="n-${k}">${l}</button>`).join("");
+  TABS.forEach(([k]) => $("n-" + k).onclick = () => show(k));
+  META = await api("/api/meta");
+  $("ver").textContent = "v" + META.version + " · footprinting defensivo";
+  $("fe-mods").innerHTML = Object.entries(META.modules).map(([k, d]) => `<label class="chk"><input type="checkbox" value="${esc(k)}" checked><span><b>${esc(k)}</b><small>${esc(d)}</small></span></label>`).join("");
+  $("sc-days").innerHTML = DAYS.map((d, i) => `<label><input type="checkbox" value="${i}" ${i === 0 ? "checked" : ""}>${d}</label>`).join("");
+  renderFlows(); renderReport(); renderSettings(); scKind(); pollJobs();
+  const h = location.hash.slice(1); show(TABS.some(([k]) => k === h) ? h : "analisar");
+})();
+</script>
+</body>
+</html>
