@@ -25,8 +25,13 @@ instalação do Python marque *Add python.exe to PATH* e *py launcher*.
 (`sudo apt install python3-tk`).
 
 Opções (aceites por `scripts/build.sh` e `scripts/build.bat`, por exemplo `scripts/build.bat --js`): `--js` instala o Playwright para o
-crawler renderizar JavaScript, `--no-tests` salta os testes finais, `--cli` força o modo texto,
-`--auto` instala sem esperar pelo botão.
+crawler renderizar JavaScript, `--no-nmap` não tenta instalar o nmap (usado pela Análise de IP; sem ele essa
+análise usa um scanner TCP interno, mais limitado), `--no-tests` salta os testes finais, `--cli` força o modo
+texto, `--auto` instala sem esperar pelo botão.
+
+O instalador tenta instalar o nmap automaticamente (winget no Windows, Homebrew no macOS, o gestor de pacotes
+da distribuição em Linux); se não conseguir, diz o comando a correr à mão e a aplicação continua a funcionar
+sem ele. Nunca é um erro fatal da instalação.
 
 O instalador cria `app/.venv`, instala as dependências, regista a aplicação e verifica que tudo
 importa e que os testes passam. Voltar a corrê-lo repara uma instalação estragada.
@@ -57,10 +62,10 @@ no menu Ficheiro. Esse comportamento desliga-se nas Definições. Separadores:
 | Separador | Para que serve |
 |---|---|
 | Analisar | Indicar um ou mais alvos, escolher o fluxo e iniciar. A análise corre em segundo plano. |
-| Fluxo de procura | Ver os fluxos, criar os seus (que passos correm, limites do crawler) e escolher o predefinido. |
+| Fluxo de procura | Ver os fluxos, criar os seus (que passos correm, limites do crawler, opções da Análise de IP) e escolher o predefinido. |
 | Agendamento | Marcar análises: uma vez, todos os dias, em certos dias da semana ou num dia do mês. |
 | Relatório | Escolher as secções que entram no relatório, a gravidade mínima, os formatos e o envio por e-mail no fim. |
-| Resultados | Histórico das análises, com os achados, o relatório, exportação e importação em JSON. |
+| Resultados | Histórico das análises, com os achados, o relatório, exportação/importação em JSON e o botão "Analisar IPs…" para o varrimento de portas. |
 | Analisar e-mail | Analisar o cabeçalho de uma mensagem ou um ficheiro `.eml`. |
 | Definições | Nome da organização e servidor SMTP. |
 
@@ -79,6 +84,11 @@ footprint daemon                                   # só o agendador, sem interf
 footprint web                                      # interface no browser, para máquinas sem ambiente gráfico
 footprint history | report ID --formats pdf,md | flows
 footprint email mensagem.eml
+
+footprint ports 203.0.113.10                       # análise de IP: portas conhecidas, modo furtivo
+footprint ports 203.0.113.10 --mode rajada         # nmap básico e rápido (top 1000 portas)
+footprint ports --from-result 20260101-120000 -y   # usa os IPs de uma análise guardada, sem perguntar
+footprint ports 203.0.113.10 --dry-run             # só mostra o comando nmap, não executa nada
 ```
 
 `footprint -h` e `footprint COMANDO -h` mostram todas as opções.
@@ -98,12 +108,13 @@ computador; em alternativa, defina a variável de ambiente `FOOTPRINT_SMTP_PASSW
 | Módulo | Conteúdo |
 |---|---|
 | `http` | Cabeçalhos de toda a cadeia de redirecionamentos, IP, protocolo, explicação de cada cabeçalho, os que revelam informação e avaliação dos cabeçalhos de segurança (HSTS, CSP, X-Frame-Options...). |
-| `tech` | 175 assinaturas de 145 tecnologias (servidor, SO, linguagem, framework, CMS, e-commerce, plugins, bibliotecas JS, CDN, WAF, cache, analytics), com versão, confiança e evidências. Infere a versão do SO pelo pacote do servidor e avisa quando há CDN ou proxy à frente ou evidências contraditórias. |
+| `tech` | ~360 assinaturas (servidor, SO, linguagem, framework, CMS, e-commerce, plugins/temas, bibliotecas JS, CDN, WAF, cache, analytics), com versão, confiança e evidências. A versão sai de cabeçalhos, `meta generator`, nomes de ficheiros e `?ver=`, caminhos de CDN (`cdnjs`, `jsDelivr`, `unpkg`…), banners dentro dos JS/CSS que a página carrega (`jQuery v3.6.0`) e, com a verificação ativa, de ficheiros públicos do CMS (`/feed/`, `readme.txt` dos plugins, `wp-json`, `CHANGELOG.txt`). Com *renderizar JavaScript* (Playwright instalado) lê também o DOM final e variáveis como `React.version`/`jQuery.fn.jquery`. Infere SO, linguagem e base de dados por implicação, e avisa de CDN/proxy, evidências contraditórias e versões diferentes da mesma biblioteca. |
 | `source` | Meta author e generator, comentários HTML com alertas (credenciais, IPs, caminhos, SQL), e-mails (incluindo ofuscados e protegidos pelo Cloudflare), telefones, nomes, formulários, scripts (SRI, source maps) e flags dos cookies. |
 | `urls` | Árvore de diretorias, parâmetros (os que merecem revisão ficam assinalados), ficheiros por tipo (backups, configuração, documentos), endpoints XHR/fetch, subdomínios, domínios externos e links para urlscan.io, crt.sh, Wayback Machine, BuiltWith e pesquisas Google. |
 | `crawler` | Percorre o site respeitando o `robots.txt`, opcionalmente com renderização de JavaScript, recolhe contactos e lê os metadados de PDF, DOCX, XLSX, PPTX e ODT (autor, software, empresa, utilizadores em caminhos). |
 | `dns` | Registos A, AAAA, MX, NS, TXT, SOA, CAA e CNAME, avaliação de SPF e DMARC, teste de transferência de zona (AXFR) em cada servidor de nomes, serviços revelados por registos TXT e subdomínios em Certificate Transparency (crt.sh). |
 | `active` | `robots.txt`, `sitemap.xml`, `humans.txt`, `security.txt` e a assinatura da página 404. |
+| `ports` | **Análise de IP** (opcional, mais intrusiva — pede confirmação de autorização): varrimento de portas aos IPs do `http`/`dns`, com nmap (ou um scanner interno se não houver nmap). Dois modos: **furtivo** (por omissão) só as portas de serviços conhecidos, com intervalos para não disparar alarmes de IDS/IPS; **rajada**, um nmap básico e rápido (top 1000 portas por omissão). Presets de portas (conhecidas, top 100/1000, web, bases de dados, administração remota, correio, todas, UDP comuns) ou uma lista própria; tipo de varrimento (automático/connect/SYN/UDP/ping), deteção de versão e de SO, scripts NSE seguros. Para exercícios de red/blue team: MAC e IP de origem falsificados, decoys e fragmentação de pacotes — só funcionam com o nmap e privilégios de administrador/root, e ficam avisadas e ignoradas sem isso. Mostra o comando nmap exato antes de correr, compara com o varrimento anterior aos mesmos IPs (portas que abriram/fecharam) e guarda um histórico próprio (`data/portscans`). Usa-se dentro de um fluxo (ex.: `infra-portas`) ou à parte, com `footprint ports` ou o botão "Analisar IPs…". |
 
 A análise de e-mail mostra remetente, Return-Path, IP de origem, percurso `Received` com atrasos,
 SPF, DKIM e DMARC, software de envio, pixels de abertura, links de redirecionamento e serviços de
@@ -121,7 +132,7 @@ que encontra todas, que o crawler não visita o caminho proibido no `robots.txt`
 respeitam as secções escolhidas e que o e-mail chega com o anexo (a um servidor SMTP falso local).
 
 ```
-cd app && python -m unittest discover -s tests -v   # 25 testes, cerca de 2 segundos, sem Internet
+cd app && python -m unittest discover -s tests -v   # 112 testes, cerca de 10 segundos, sem Internet
 ```
 
 Para ver o mesmo à mão:
@@ -138,7 +149,7 @@ README.md, Instalar Footprinting Helper.lnk, Desinstalar Footprinting Helper.lnk
 scripts/           build.bat/.sh (instalar), open-gui-interface.bat/.sh (abrir a app), open-in-cmd.bat/.sh (linha de comandos)
 app/
   footprint/
-    engine/        módulos de análise e orquestrador (scan.py)
+    engine/        módulos de análise e orquestrador (scan.py); port_scan.py é a Análise de IP (nmap/scanner interno)
     pipeline.py    analisar -> guardar -> relatório -> e-mail; execução em background
     scheduler/     rotinas (APScheduler)
     reports/       PDF, HTML, Markdown, JSON e envio SMTP
@@ -151,7 +162,7 @@ app/
   tests/           validação
   tools/           geração dos ícones
   exemplos/        relatório e capturas de exemplo
-  data/            resultados, relatórios, rotinas e definições (criada ao usar)
+  data/            resultados, relatórios, rotinas, varrimentos de portas e definições (criada ao usar)
 ```
 
 Decisões de desenho: o trabalho é quase todo espera de rede, por isso o motor é assíncrono
@@ -168,6 +179,9 @@ interface alternativa no browser só aceita ligações de `127.0.0.1` e rejeita 
   Internet. A lógica de avaliação de SPF e DMARC tem testes unitários. Para validar o AXFR em
   laboratório, use uma zona própria num BIND local ou `zonetransfer.me`, que existe para esse fim.
 - A deteção de tecnologias depende de assinaturas; uma CDN ou um proxy escondem a origem.
+- A Análise de IP (varrimento de portas) não foi testada contra o nmap real (não estava instalado no ambiente
+  de desenvolvimento); o scanner interno (sem nmap) foi validado com testes. SYN, UDP, deteção de SO, MAC/IP
+  falsificados, decoys e fragmentação de pacotes só funcionam com o nmap e privilégios de administrador/root.
 - A renderização de JavaScript precisa do Playwright (`pip install playwright` e
   `playwright install chromium`) e não foi testada.
 - O crawler fica no host indicado; não segue para subdomínios.

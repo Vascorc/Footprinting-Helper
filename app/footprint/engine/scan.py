@@ -8,13 +8,15 @@ from typing import Any, Callable
 
 from .. import __version__
 from ..config import ScanConfig
-from .active_checks import active_checks
+from .active_checks import active_checks, fetch_error_pages
 from .crawler import crawl
 from .dns_analysis import analyze_dns
 from .http_analysis import analyze_http
 from .net import host_of, make_client, normalize_target
+from .port_scan import PortScanError, risky_findings, scan_ips
 from .source_analysis import analyze_source
-from .tech_detect import detect_technologies
+from .tech_detect import detect_technologies, enrich_with_error_pages, enrich_with_files, enrich_with_probes
+from .tech_fetch import fetch_cms_probes, fetch_script_files, render_probe
 from .urls_files import analyze_urls, extract_links, osint_links
 
 Progress = Callable[[str], None]
@@ -112,12 +114,46 @@ def summarize(result: dict[str, Any]) -> dict[str, Any]:
     for f in (result.get("active") or {}).get("findings", []):
         add(f["severity"], "Verificação ativa", f["text"])
 
+    ports = result.get("ports") or {}
+    for pf in risky_findings(ports):
+        add(pf["severity"], "Portas", pf["text"],
+            "Restringir o acesso a esta porta (firewall/VPN/segmentação de rede) ou desativar o serviço se não for necessário.")
+    for note in ports.get("diff", []):
+        add("media" if "ficou aberta" in note else "baixa", "Portas", note,
+            "Confirmar se esta alteração foi intencional; se não, corrigir e voltar a analisar.")
+    for w in ports.get("warnings", []):
+        if "intermediário" in w or "CDN" in w.upper():
+            add("baixa", "Portas", w)
+
     order = {"alta": 0, "media": 1, "baixa": 2}
     findings.sort(key=lambda f: order[f["severity"]])
     counts = {s: sum(1 for f in findings if f["severity"] == s) for s in order}
     score = min(100, sum(SEVERITY_WEIGHT[f["severity"]] for f in findings))
     level = "alta" if score >= 60 else "media" if score >= 25 else "baixa"
     return {"exposure_score": score, "exposure_level": level, "counts": counts, "findings": findings}
+
+
+def _collect_target_ips(http_data: dict[str, Any] | None, dns_data: dict[str, Any] | None,
+                        tech_data: dict[str, Any] | None, options: Any) -> tuple[list[str], list[str]]:
+    """Os IPs a analisar (http + DNS A/AAAA + extras do utilizador, menos as exclusões) e avisos relevantes."""
+    ips: list[str] = []
+    for ip in (http_data or {}).get("server_ips") or []:
+        if ip not in ips:
+            ips.append(ip)
+    for recs in ((dns_data or {}).get("records") or {}).values():
+        for rtype in ("A", "AAAA"):
+            for ip in recs.get(rtype, []):
+                if ip not in ips:
+                    ips.append(ip)
+    for ip in options.extra_ips:
+        if ip not in ips:
+            ips.append(ip)
+    ips = [ip for ip in ips if ip not in options.exclude_ips]
+    notes: list[str] = []
+    if tech_data and any("intermediário" in w for w in tech_data.get("warnings", [])):
+        notes.append("A deteção de tecnologias indica um CDN/proxy à frente do site: o IP analisado pode ser "
+                     "o do CDN e não o do servidor de origem.")
+    return ips, notes
 
 
 async def scan_target(target: str, config: ScanConfig, progress: Progress | None = None) -> dict[str, Any]:
@@ -160,7 +196,11 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
         tasks = []
         if response is not None:
             if "tech" in mods:
-                tasks.append(run("tech", sync(detect_technologies, response, html)))
+                async def detect() -> dict[str, Any]:
+                    # Com "renderizar JavaScript" (e Playwright instalado) vê-se o DOM final e as variáveis JS da página.
+                    rendered = await render_probe(final_url, config.timeout) if config.render_js else None
+                    return detect_technologies(response, html, rendered)
+                tasks.append(run("tech", detect()))
             if "source" in mods and html:
                 tasks.append(run("source", sync(analyze_source, response, html)))
             if "active" in mods:
@@ -172,6 +212,34 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
             tasks.append(run("dns", analyze_dns(result["host"], client)))
         await asyncio.gather(*tasks)
 
+        # As páginas de erro (URL aleatório, .php, .aspx, .jsp) completam a deteção de tecnologias.
+        if result.get("tech") and response is not None:
+            try:
+                pages = (result.get("active") or {}).get("_error_pages")
+                if pages is None:
+                    say("tech: a sondar páginas de erro")
+                    pages = await fetch_error_pages(client, final_url)
+                result["tech"] = enrich_with_error_pages(result["tech"], pages)
+            except Exception as exc:
+                result["errors"]["tech_error_pages"] = f"{type(exc).__name__}: {exc}"
+            # Ficheiros JS/CSS que a página carrega: os banners ("jQuery v3.6.0") dão a versão exata.
+            try:
+                say("tech: a ler versões nos ficheiros JS/CSS")
+                ctx = result["tech"].get("_ctx", {})
+                files = await fetch_script_files(client, final_url, ctx.get("assets", []))
+                result["tech"] = enrich_with_files(result["tech"], files)
+            except Exception as exc:
+                result["errors"]["tech_files"] = f"{type(exc).__name__}: {exc}"
+            # Com a verificação ativa: ficheiros públicos do CMS detetado (feed, readme, wp-json, CHANGELOG…).
+            if "active" in mods:
+                try:
+                    say("tech: a confirmar versão do CMS")
+                    probes = await fetch_cms_probes(client, final_url, result["tech"])
+                    if probes:
+                        result["tech"] = enrich_with_probes(result["tech"], probes)
+                except Exception as exc:
+                    result["errors"]["tech_cms_probes"] = f"{type(exc).__name__}: {exc}"
+
         if "urls" in mods and response is not None:
             crawler = result.get("crawler") or {}
             all_urls = list(crawler.get("_all_urls", [])) or (extract_links(html, final_url) if html else [])
@@ -182,6 +250,24 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
                 result["modules_run"].append("urls")
             except Exception as exc:
                 result["errors"]["urls"] = f"{type(exc).__name__}: {exc}"
+
+        # Análise de IP: varrimento de portas aos IPs encontrados por http/DNS. Mais intrusivo do que o
+        # resto da análise, por isso só corre quando o fluxo o pede explicitamente (config.port_scan.enabled).
+        if "ports" in mods and config.port_scan.enabled:
+            ips, ip_notes = _collect_target_ips(http, result.get("dns"), result.get("tech"), config.port_scan)
+            if not ips:
+                result["errors"]["ports"] = ("Sem IPs para analisar (http e DNS não resolveram nenhum, e não há "
+                                             "IPs extra configurados no fluxo).")
+            else:
+                try:
+                    say(f"ports: a analisar portas em {', '.join(ips)} (modo {config.port_scan.mode})")
+                    result["ports"] = await scan_ips(ips, config.port_scan, progress=say)
+                    result["ports"]["warnings"] = ip_notes + result["ports"].get("warnings", [])
+                    result["modules_run"].append("ports")
+                except PortScanError as exc:
+                    result["errors"]["ports"] = str(exc)
+                except Exception as exc:
+                    result["errors"]["ports"] = f"{type(exc).__name__}: {exc}"
 
     result = _strip_private(result)
     result["summary"] = summarize(result)

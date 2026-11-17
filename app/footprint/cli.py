@@ -8,12 +8,14 @@ import sys
 from pathlib import Path
 
 from . import __version__, storage
-from .config import MODULES, REPORT_SECTIONS
+from .config import MODULES, PortScanOptions, REPORT_SECTIONS
 
-COMMANDS = {"gui", "web", "daemon", "schedule", "history", "report", "flows", "email", "lab"}
+COMMANDS = {"gui", "web", "daemon", "schedule", "history", "report", "flows", "email", "lab", "ports"}
 COLORS = {"alta": "\033[91m", "media": "\033[93m", "baixa": "\033[92m", "dim": "\033[2m", "bold": "\033[1m", "end": "\033[0m"}
 SEV_UP = {"alta": "ALTA", "media": "MÉDIA", "baixa": "BAIXA"}
 NOTICE = ("Use esta ferramenta apenas em sistemas da sua organização ou para os quais tem autorização escrita.")
+PORTS_NOTICE = ("O varrimento de portas manda pacotes diretamente aos IPs indicados: é mais intrusivo do que o "
+                "resto desta ferramenta. " + NOTICE)
 
 
 def c(text: str, color: str, enabled: bool) -> str:
@@ -38,6 +40,7 @@ outros comandos:
   footprint schedule add|list|remove|run        gerir rotinas
   footprint history | report ID | flows         análises guardadas, relatórios e fluxos
   footprint email mensagem.eml                  analisar cabeçalhos de um e-mail
+  footprint ports IP [IP...]                    análise de IP: varrimento de portas (ver 'footprint ports -h')
   footprint lab                                 site de laboratório para testar
   (use 'footprint COMANDO -h' para a ajuda de cada um)""")
     p.add_argument("targets", nargs="*", metavar="alvo", help="domínio ou URL (um ou mais)")
@@ -348,6 +351,149 @@ def cmd_email(argv: list[str]) -> int:
           f"servicos: {', '.join(tr['services']) or '-'}")
     for al in r["alerts"]:
         print(f"  [{al['severity'].upper()}] {al['text']}")
+    return 0
+
+
+def ports_parser() -> argparse.ArgumentParser:
+    from .engine.port_scan import PORT_PRESETS
+    p = argparse.ArgumentParser(
+        prog="footprint ports", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Análise de IP: varrimento de portas (nmap, com um scanner interno como alternativa).\n" + PORTS_NOTICE,
+        epilog="""exemplos:
+  footprint ports 192.0.2.10                     portas de serviços conhecidos, modo furtivo (por omissão)
+  footprint ports 192.0.2.10 --mode rajada        nmap básico e rápido (top 1000 portas)
+  footprint ports 192.0.2.10 --preset todas -y    todas as portas, autorização já confirmada
+  footprint ports --from-result 20260101-120000   usa os IPs encontrados nessa análise guardada
+  footprint ports 192.0.2.10 --dry-run            só mostra o comando, não executa nada
+presets de portas: """ + ", ".join(PORT_PRESETS))
+    p.add_argument("ips", nargs="*", help="IPs ou nomes a analisar")
+    p.add_argument("--from-result", metavar="ID", help="usa os IPs de uma análise guardada (ver 'footprint history')")
+    g = p.add_argument_group("portas e modo")
+    g.add_argument("--mode", choices=["furtivo", "rajada"], default="furtivo",
+                   help="furtivo: portas conhecidas com intervalos, para não disparar alarmes (por omissão). "
+                        "rajada: nmap básico, rápido, sem otimizações de deteção.")
+    g.add_argument("--preset", choices=list(PORT_PRESETS), help="conjunto de portas; por omissão depende do --mode")
+    g.add_argument("--ports", dest="custom_ports", metavar="LISTA", help="lista própria, ex.: 22,80,8000-8100")
+    g.add_argument("--protocol", choices=["tcp", "udp", "ambos"], default="tcp")
+    g.add_argument("--scan-type", choices=["auto", "connect", "syn", "udp", "ping"], default="auto",
+                   help="auto: o nmap escolhe (SYN se admin/root, senão connect). ping: só vê se o alvo responde.")
+    g.add_argument("--timing", metavar="T0-T5", help="perfil de tempo do nmap; por omissão segue o --mode")
+    g.add_argument("--scan-delay", type=int, metavar="MS", help="intervalo mínimo entre sondas")
+    g.add_argument("--max-rate", type=int, metavar="N", help="pacotes por segundo no máximo (só com nmap)")
+    g.add_argument("--host-timeout", type=int, metavar="S", help="desiste de um alvo depois de N segundos")
+    g.add_argument("--sequential-ports", action="store_true", help="não misturar a ordem das portas")
+    g.add_argument("--no-randomize-hosts", action="store_true")
+    d = p.add_argument_group("deteção")
+    d.add_argument("--no-service-version", action="store_true", help="não identificar a versão dos serviços")
+    d.add_argument("--os-detection", action="store_true", help="tentar identificar o SO (precisa de admin/root)")
+    d.add_argument("--scripts", choices=["none", "basico", "seguro"], default="none",
+                   help="scripts NSE do nmap: nenhum, um conjunto básico, ou a categoria 'safe' do nmap")
+    r = p.add_argument_group("simulação de rede para red/blue team (só com nmap e privilégios de administrador/root)")
+    r.add_argument("--source-port", type=int, metavar="PORTA")
+    r.add_argument("--spoof-mac", metavar="original|random|MAC", default="none")
+    r.add_argument("--decoy", action="append", default=[], dest="decoys", metavar="IP|RND:N|ME", help="repetível")
+    r.add_argument("--fragment", action="store_true")
+    r.add_argument("--mtu", type=int, metavar="N")
+    r.add_argument("--spoof-ip", metavar="IP",
+                   help="IP de origem falsificado; não traz resultados reais, serve para testar o próprio IDS/IPS")
+    r.add_argument("--interface", metavar="NOME", help="interface de rede para --spoof-ip/--spoof-mac")
+    o = p.add_argument_group("alvos e segurança")
+    o.add_argument("--exclude", action="append", default=[], metavar="IP", help="IPs a nunca analisar (repetível)")
+    o.add_argument("--max-targets", type=int, default=5)
+    o.add_argument("-y", "--yes", action="store_true", help="confirma a autorização sem perguntar (necessário em scripts)")
+    o.add_argument("--dry-run", action="store_true", help="só mostra o comando que seria executado")
+    o.add_argument("--json", action="store_true")
+    o.add_argument("--no-color", action="store_true")
+    return p
+
+
+def cmd_ports(argv: list[str]) -> int:
+    from .config import PortScanOptions
+    from .engine.port_scan import RISKY_PORTS, PortScanError, capabilities, preview_command
+    from .pipeline import run_port_scan
+
+    parser = ports_parser()
+    a = parser.parse_args(argv)
+    targets = list(a.ips)
+    if a.from_result:
+        res = storage.load_result(a.from_result)
+        if not res:
+            parser.error(f"análise '{a.from_result}' não encontrada.")
+        for t in res.get("targets", []):
+            targets += (t.get("http") or {}).get("server_ips") or []
+            for recs in (t.get("dns") or {}).get("records", {}).values():
+                targets += recs.get("A", []) + recs.get("AAAA", [])
+        targets = list(dict.fromkeys(targets))
+    if not targets:
+        parser.print_help()
+        return 2
+
+    preset = a.preset or ("top1000" if a.mode == "rajada" else "conhecidas")
+    if a.custom_ports:
+        preset = "personalizado"
+    options = PortScanOptions(
+        enabled=True, mode=a.mode, preset=preset, custom_ports=a.custom_ports or "", protocol=a.protocol,
+        scan_type=a.scan_type, timing_override=a.timing or "", scan_delay_ms=a.scan_delay or 0,
+        max_rate=a.max_rate or 0, host_timeout=a.host_timeout or 0, randomize_hosts=not a.no_randomize_hosts,
+        randomize_ports=not a.sequential_ports, service_version=not a.no_service_version,
+        os_detection=a.os_detection, scripts=a.scripts, source_port=a.source_port or 0, spoof_mac=a.spoof_mac,
+        decoys=a.decoys, fragment_packets=a.fragment, mtu=a.mtu or 0, spoof_ip=a.spoof_ip or "",
+        interface=a.interface or "", exclude_ips=a.exclude, max_targets=a.max_targets)
+
+    color = sys.stdout.isatty() and not a.no_color
+    caps = capabilities()
+    preview = preview_command(options, targets, caps["elevated"])
+    print(c(PORTS_NOTICE, "dim", color))
+    print("Comando: " + preview["command_text"])
+    for w in preview["warnings"]:
+        print(c("Aviso: " + w, "media", color))
+    if not caps["nmap_installed"]:
+        print(c("O nmap não está instalado nesta máquina; vai ser usado um scanner TCP interno, mais limitado "
+                "(sem UDP, SYN, deteção de SO, MAC/IP falsificados, decoys nem fragmentação).", "media", color))
+    if a.dry_run:
+        return 0
+    if not a.yes:
+        try:
+            resp = input(f"Confirma que tem autorização para analisar {', '.join(targets)}? [s/N] ").strip().lower()
+        except EOFError:
+            resp = ""
+        if resp not in ("s", "sim", "y", "yes"):
+            print("Cancelado: autorização não confirmada.")
+            return 1
+
+    try:
+        record = asyncio.run(run_port_scan(
+            targets, options, progress=lambda m: print(c("  " + m, "dim", color), file=sys.stderr)))
+    except PortScanError as exc:
+        print(c(f"Erro: {exc}", "alta", color), file=sys.stderr)
+        return 1
+    result = record["result"]
+    if a.json:
+        print(json.dumps(record, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"\nMotor: {result['engine']}  ·  alvos: {', '.join(result['targets'])}")
+    for h in result["hosts"]:
+        open_ports = sorted((p for p in h["ports"] if p["state"] == "open"), key=lambda x: x["port"])
+        print(f"\n{h['ip']}  ({h['status']}){'  MAC ' + h['mac'] if h.get('mac') else ''}")
+        if not open_ports:
+            print(c("  Nenhuma porta aberta nas portas testadas.", "baixa", color))
+        for pr in open_ports:
+            extra = " ".join(x for x in (pr.get("product"), pr.get("version")) if x)
+            risky = pr["port"] in RISKY_PORTS
+            print(c(f"  {pr['port']:>6}/{pr['protocol']:<3} {pr.get('service') or '?':<18} {extra}",
+                   "media" if risky else "baixa", color))
+        for g in h.get("os_guesses", []):
+            print(f"  SO provável: {g['name']} ({g['accuracy']}%)")
+    if result.get("diff"):
+        print("\nDesde o último varrimento a estes mesmos IPs:")
+        for n in result["diff"]:
+            print(c("  - " + n, "media" if "ficou aberta" in n else "dim", color))
+    if result.get("warnings"):
+        print("\nAvisos:")
+        for w in result["warnings"]:
+            print(c("  - " + w, "media", color))
+    print(f"\nGuardado como {record['id']} (histórico próprio de varrimentos de portas).")
     return 0
 
 

@@ -1,7 +1,7 @@
 """Instalador gráfico do Footprinting Helper.
 
 Duplo clique neste ficheiro (ou em scripts/Instalar-Footprint.vbs / scripts/build.bat) abre o
-assistente, sem janela de comandos. Opções para automação:  --cli  --auto  --js  --no-tests
+assistente, sem janela de comandos. Opções para automação:  --cli  --auto  --js  --no-nmap  --no-tests
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def lerp(c1: str, c2: str, t: float) -> str:
 
 def main() -> int:
     args = sys.argv[1:]
-    opts = core.Options(js_support="--js" in args, run_tests="--no-tests" not in args)
+    opts = core.Options(js_support="--js" in args, run_tests="--no-tests" not in args, install_nmap="--no-nmap" not in args)
     if "--cli" in args:
         return core.run_cli(opts)
     try:
@@ -229,10 +229,12 @@ class Wizard:
         self.var_desktop = tk.BooleanVar(value=self.opts.desktop_shortcut)
         self.var_menu = tk.BooleanVar(value=self.opts.menu_shortcut)
         self.var_js = tk.BooleanVar(value=self.opts.js_support)
+        self.var_nmap = tk.BooleanVar(value=self.opts.install_nmap)
         self.var_tests = tk.BooleanVar(value=self.opts.run_tests)
         menu_text = "Adicionar ao menu Iniciar" if core.IS_WIN else "Adicionar ao menu de aplicações"
         for var, text in ((self.var_desktop, "Criar atalho no ambiente de trabalho"), (self.var_menu, menu_text),
                           (self.var_js, "Suporte para renderizar JavaScript no crawler (mais 150 MB)"),
+                          (self.var_nmap, "Instalar o nmap (para a Análise de IP / varrimento de portas)"),
                           (self.var_tests, "Verificar a instalação com os testes")):
             tk.Checkbutton(p, text=text, variable=var, bg=BG, activebackground=BG, fg=INK, activeforeground=INK, selectcolor=BG,
                            font=self.f(10), anchor="w", highlightthickness=0, bd=0).pack(anchor="w", padx=pad - 4, pady=2)
@@ -298,7 +300,7 @@ class Wizard:
         if self.running:
             return
         self.opts = core.Options(desktop_shortcut=self.var_desktop.get(), menu_shortcut=self.var_menu.get(),
-                                 js_support=self.var_js.get(), run_tests=self.var_tests.get())
+                                 js_support=self.var_js.get(), install_nmap=self.var_nmap.get(), run_tests=self.var_tests.get())
         core.CANCEL.clear()
         self.cancelled, self.running = False, True
         self.full_log.clear()

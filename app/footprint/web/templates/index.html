@@ -44,6 +44,11 @@ iframe{width:100%;height:70vh;border:1px solid var(--line);border-radius:8px;bac
 pre{background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:10px;overflow:auto;font-size:12.5px;max-height:220px;margin:8px 0 0}
 .spin{display:inline-block;width:12px;height:12px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:r 1s linear infinite;vertical-align:-1px;margin-right:6px}
 @keyframes r{to{transform:rotate(360deg)}}
+details.adv{border:1px solid var(--line);border-radius:8px;padding:2px 13px 10px;margin:14px 0}
+details.adv summary{cursor:pointer;font-weight:600;padding:9px 0;font-size:14px}
+.warnbox{background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:10px 13px;margin:10px 0;font-size:13.5px}
+.ipchk{display:flex;align-items:center;gap:8px;font-weight:400;margin:4px 0}
+code.cmd{display:block;background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:9px 11px;margin:8px 0;font-size:12.5px;white-space:pre-wrap;word-break:break-all;font-family:ui-monospace,Consolas,monospace}
 </style>
 </head>
 <body>
@@ -81,6 +86,11 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:
     <div class="row"><div><label for="fe-depth">Profundidade do crawler</label><input type="number" id="fe-depth" min="0" max="5" value="2"></div>
     <div><label for="fe-pages">Máximo de páginas</label><input type="number" id="fe-pages" min="1" max="500" value="40"></div></div>
     <label class="chk"><input type="checkbox" id="fe-js"><span>Renderizar JavaScript no crawler<small>Mais lento. Requer o Playwright instalado.</small></span></label>
+    <div id="fe-ports-box" hidden>
+      <label>Análise de IP (varrimento de portas)</label>
+      <p class="hint">Corre depois do resto, sobre os IPs encontrados por http/DNS. É mais intrusivo: manda pacotes ao alvo.</p>
+      <div id="fe-ports"></div>
+    </div>
     <div class="acts"><button class="b" id="fe-save">Guardar fluxo</button><span class="msg" id="fe-msg"></span></div>
   </div>
 </section>
@@ -135,6 +145,28 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:
   <div id="res-detail" hidden></div>
 </section>
 
+<section id="t-portas">
+  <div class="card">
+    <h2>Analisar IPs</h2>
+    <p class="hint">Varrimento de portas (nmap, ou um scanner interno se não houver nmap) sobre IPs encontrados numa
+      análise ou indicados à mão. É mais intrusivo do que o resto desta ferramenta: manda pacotes diretamente aos IPs.</p>
+    <label for="ps-from">A partir de uma análise guardada (opcional)</label>
+    <div class="row"><div><select id="ps-from"><option value="">— nenhuma, só os IPs abaixo —</option></select></div>
+    <div style="flex:0"><button class="s" id="ps-load">Carregar IPs</button></div></div>
+    <label for="ps-ips">IPs ou nomes (um por linha)</label>
+    <textarea id="ps-ips" placeholder="203.0.113.10&#10;203.0.113.11"></textarea>
+    <div id="ps-notes"></div>
+    <div id="ps-form"></div>
+    <label class="chk"><input type="checkbox" id="ps-auth"><span>Confirmo que tenho autorização para analisar estes IPs (são da minha organização ou tenho autorização escrita).</span></label>
+    <div class="acts"><button class="s" id="ps-preview">Pré-visualizar comando</button>
+      <button class="b" id="ps-go">Iniciar varrimento</button><span class="msg" id="ps-msg"></span></div>
+    <div id="ps-preview-out"></div>
+  </div>
+  <div class="card"><h2>Em segundo plano</h2><div id="ps-jobs"><div class="empty">Nenhum varrimento a correr.</div></div></div>
+  <div class="card"><h2>Varrimentos guardados</h2><div id="ps-list"></div></div>
+  <div id="ps-detail" hidden></div>
+</section>
+
 <section id="t-email">
   <div class="card">
     <h2>Analisar um e-mail</h2>
@@ -169,10 +201,11 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const TABS = [["analisar","Analisar"],["fluxo","Fluxo de procura"],["agenda","Agendamento"],["relatorio","Relatório"],["resultados","Resultados"],["email","Analisar e-mail"],["definicoes","Definições"]];
+const TABS = [["analisar","Analisar"],["fluxo","Fluxo de procura"],["portas","Análise de IP"],["agenda","Agendamento"],["relatorio","Relatório"],["resultados","Resultados"],["email","Analisar e-mail"],["definicoes","Definições"]];
 const DAYS = ["Seg","Ter","Qua","Qui","Sex","Sáb","Dom"];
 const SEV = {alta:"Alta", media:"Média", baixa:"Baixa"};
 let META = null, pickedFlow = null, seenDone = new Set(), firstJobs = true;
+let PS_META = null, psSeenDone = new Set(), psFirstJobs = true;
 
 async function api(path, method = "GET", body) {
   const opt = {method, headers: {}};
@@ -192,6 +225,7 @@ function show(tab) {
   location.hash = tab;
   if (tab === "resultados") loadResults();
   if (tab === "agenda") loadSchedules();
+  if (tab === "portas") loadPortsTab();
 }
 
 // ---------- tema
@@ -217,22 +251,115 @@ function renderFlows() {
   $("flow-list").querySelectorAll("[data-edit]").forEach(b => b.onclick = () => editFlow(b.dataset.edit));
   $("sc-flow").innerHTML = Object.entries(META.flows).map(([k, f]) => `<option value="${esc(k)}" ${k === def ? "selected" : ""}>${esc(f.label || k)}</option>`).join("");
 }
+function updateFeModsVisibility() {
+  const on = document.querySelector('#fe-mods input[value="ports"]')?.checked;
+  $("fe-ports-box").hidden = !on;
+}
 function editFlow(k) {
   const f = META.flows[k];
   $("fe-key").value = f.builtin ? k + "-2" : k; $("fe-label").value = (f.label || k) + (f.builtin ? " (cópia)" : "");
   $("fe-depth").value = f.crawl_depth; $("fe-pages").value = f.crawl_max_pages; $("fe-js").checked = !!f.render_js;
   document.querySelectorAll("#fe-mods input").forEach(i => i.checked = f.modules.includes(i.value));
+  updateFeModsVisibility();
+  psApply("fe-ports", f.port_scan || {});
   $("fe-title").textContent = f.builtin ? "Criar um fluxo a partir de " + (f.label || k) : "Editar fluxo";
   $("fe-title").scrollIntoView({behavior: "smooth"});
 }
 $("fe-save").onclick = async () => {
   try {
     const key = $("fe-key").value.trim();
-    await api("/api/flows/" + encodeURIComponent(key), "PUT", {label: $("fe-label").value, modules: [...document.querySelectorAll("#fe-mods input:checked")].map(i => i.value),
-      crawl_depth: +$("fe-depth").value, crawl_max_pages: +$("fe-pages").value, render_js: $("fe-js").checked});
+    const modules = [...document.querySelectorAll("#fe-mods input:checked")].map(i => i.value);
+    const port_scan = {...psRead("fe-ports"), enabled: modules.includes("ports")};
+    await api("/api/flows/" + encodeURIComponent(key), "PUT", {label: $("fe-label").value, modules,
+      crawl_depth: +$("fe-depth").value, crawl_max_pages: +$("fe-pages").value, render_js: $("fe-js").checked, port_scan});
     await loadMeta(); say("fe-msg", "Fluxo guardado.", true);
   } catch (e) { say("fe-msg", e.message); }
 };
+
+// ---------- análise de IP (varrimento de portas) — campos partilhados pelo editor de fluxos e pelo separador próprio
+function psFieldsHtml(p) {
+  const presetOpts = Object.entries(PS_META.presets).map(([k, v]) => `<option value="${esc(k)}">${esc(v.label)}</option>`).join("");
+  const timingOpts = Object.entries(PS_META.timing_labels).map(([k, v]) => `<option value="${esc(k)}">${esc(k)} — ${esc(v)}</option>`).join("");
+  return `
+  <div class="row"><div><label for="${p}-mode">Modo</label><select id="${p}-mode">
+    <option value="furtivo">Furtivo (portas conhecidas, com intervalos — não disparar alarmes)</option>
+    <option value="rajada">Rajada (nmap básico, rápido)</option></select></div>
+  <div><label for="${p}-preset">Portas</label><select id="${p}-preset">${presetOpts}</select></div></div>
+  <div id="${p}-customwrap" hidden><label for="${p}-custom">Lista personalizada</label><input type="text" id="${p}-custom" placeholder="22,80,8000-8100"></div>
+  <div class="row">
+    <div><label for="${p}-protocol">Protocolo</label><select id="${p}-protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="ambos">Ambos</option></select></div>
+    <div><label for="${p}-scantype">Tipo de varrimento</label><select id="${p}-scantype">
+      <option value="auto">Automático (o nmap escolhe)</option><option value="connect">Connect (sem privilégios)</option>
+      <option value="syn">SYN (precisa de administrador/root)</option><option value="udp">UDP</option>
+      <option value="ping">Só descobrir se responde (ping)</option></select></div>
+    <div><label for="${p}-scripts">Scripts (NSE)</label><select id="${p}-scripts">
+      <option value="none">Nenhum</option><option value="basico">Básico</option><option value="seguro">Seguro ('safe' do nmap)</option></select></div>
+  </div>
+  <div class="row">
+    <div><label class="chk"><input type="checkbox" id="${p}-sv"><span>Identificar versão dos serviços</span></label></div>
+    <div><label class="chk"><input type="checkbox" id="${p}-os"><span>Tentar identificar o SO<small>Precisa de administrador/root</small></span></label></div>
+  </div>
+  <details class="adv"><summary>Opções avançadas de tempo e alvos</summary>
+    <div class="row">
+      <div><label for="${p}-timing">Perfil de tempo (substitui o modo)</label><select id="${p}-timing"><option value="">Automático pelo modo</option>${timingOpts}</select></div>
+      <div><label for="${p}-delay">Intervalo entre sondas (ms)</label><input type="number" id="${p}-delay" min="0"></div>
+      <div><label for="${p}-rate">Máx. pacotes/s</label><input type="number" id="${p}-rate" min="0"></div>
+      <div><label for="${p}-hosttimeout">Desistir de um alvo após (s)</label><input type="number" id="${p}-hosttimeout" min="0"></div>
+    </div>
+    <div class="row">
+      <div><label class="chk"><input type="checkbox" id="${p}-randhosts"><span>Misturar a ordem dos alvos</span></label></div>
+      <div><label class="chk"><input type="checkbox" id="${p}-randports"><span>Misturar a ordem das portas</span></label></div>
+      <div><label for="${p}-srcport">Porta de origem</label><input type="number" id="${p}-srcport" min="0" max="65535"></div>
+      <div><label for="${p}-maxtargets">Máx. de alvos</label><input type="number" id="${p}-maxtargets" min="1" max="64"></div>
+    </div>
+    <label for="${p}-exclude">IPs a excluir (um por linha)</label><textarea id="${p}-exclude" style="min-height:50px"></textarea>
+  </details>
+  <details class="adv"><summary>Simulação de rede para red/blue team</summary>
+    <div class="warnbox">Só funcionam com o nmap instalado e privilégios de administrador/root. O IP de origem falsificado
+      não traz resultados reais: serve para gerar tráfego de teste que o vosso IDS/IPS deve detetar.</div>
+    <div class="row">
+      <div><label for="${p}-mac">MAC de origem</label><select id="${p}-mac">
+        <option value="none">Original</option><option value="random">Aleatório</option><option value="custom">Personalizado…</option></select></div>
+      <div id="${p}-macwrap" hidden><label for="${p}-maccustom">MAC/fabricante</label><input type="text" id="${p}-maccustom" placeholder="AA:BB:CC:DD:EE:FF"></div>
+      <div><label class="chk"><input type="checkbox" id="${p}-frag"><span>Fragmentar pacotes</span></label></div>
+      <div><label for="${p}-mtu">MTU personalizado</label><input type="number" id="${p}-mtu" min="0"></div>
+    </div>
+    <label for="${p}-decoys">Decoys (um por linha: IP, RND:N ou ME)</label><textarea id="${p}-decoys" style="min-height:50px" placeholder="RND:5&#10;198.51.100.7"></textarea>
+    <div class="row">
+      <div><label for="${p}-spoofip">IP de origem falsificado</label><input type="text" id="${p}-spoofip" placeholder="198.51.100.9"></div>
+      <div><label for="${p}-iface">Interface de rede</label><input type="text" id="${p}-iface" placeholder="eth0"></div>
+    </div>
+  </details>`;
+}
+function psUpdateToggles(p) { $(p + "-customwrap").hidden = $(p + "-preset").value !== "personalizado"; $(p + "-macwrap").hidden = $(p + "-mac").value !== "custom"; }
+function psWire(p) { $(p + "-preset").onchange = () => psUpdateToggles(p); $(p + "-mac").onchange = () => psUpdateToggles(p); }
+function psRead(p) {
+  const mac = $(p + "-mac").value;
+  return {mode: $(p + "-mode").value, preset: $(p + "-preset").value, custom_ports: $(p + "-custom").value,
+    protocol: $(p + "-protocol").value, scan_type: $(p + "-scantype").value, timing_override: $(p + "-timing").value,
+    scan_delay_ms: +$(p + "-delay").value || 0, max_rate: +$(p + "-rate").value || 0, host_timeout: +$(p + "-hosttimeout").value || 0,
+    randomize_hosts: $(p + "-randhosts").checked, randomize_ports: $(p + "-randports").checked,
+    service_version: $(p + "-sv").checked, os_detection: $(p + "-os").checked, scripts: $(p + "-scripts").value,
+    source_port: +$(p + "-srcport").value || 0, spoof_mac: mac === "custom" ? ($(p + "-maccustom").value.trim() || "none") : mac,
+    decoys: $(p + "-decoys").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean), fragment_packets: $(p + "-frag").checked,
+    mtu: +$(p + "-mtu").value || 0, spoof_ip: $(p + "-spoofip").value.trim(), interface: $(p + "-iface").value.trim(),
+    exclude_ips: $(p + "-exclude").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean), max_targets: +$(p + "-maxtargets").value || 5};
+}
+function psApply(p, o) {
+  o = {...PS_META.default_options, ...(o || {})};
+  $(p + "-mode").value = o.mode; $(p + "-preset").value = o.preset; $(p + "-custom").value = o.custom_ports;
+  $(p + "-protocol").value = o.protocol; $(p + "-scantype").value = o.scan_type; $(p + "-timing").value = o.timing_override;
+  $(p + "-delay").value = o.scan_delay_ms || ""; $(p + "-rate").value = o.max_rate || ""; $(p + "-hosttimeout").value = o.host_timeout || "";
+  $(p + "-randhosts").checked = o.randomize_hosts; $(p + "-randports").checked = o.randomize_ports;
+  $(p + "-sv").checked = o.service_version; $(p + "-os").checked = o.os_detection; $(p + "-scripts").value = o.scripts;
+  $(p + "-srcport").value = o.source_port || ""; $(p + "-maxtargets").value = o.max_targets;
+  $(p + "-exclude").value = (o.exclude_ips || []).join("\n");
+  const custom = !["none", "random"].includes(o.spoof_mac);
+  $(p + "-mac").value = custom ? "custom" : o.spoof_mac; $(p + "-maccustom").value = custom ? o.spoof_mac : "";
+  $(p + "-frag").checked = o.fragment_packets; $(p + "-mtu").value = o.mtu || "";
+  $(p + "-decoys").value = (o.decoys || []).join("\n"); $(p + "-spoofip").value = o.spoof_ip || ""; $(p + "-iface").value = o.interface || "";
+  psUpdateToggles(p);
+}
 
 // ---------- analisar e jobs
 $("go").onclick = async () => {
@@ -258,6 +385,93 @@ async function pollJobs() {
   firstJobs = false;
 }
 setInterval(pollJobs, 1500);
+
+// ---------- análise de IP: separador próprio
+async function loadPortsTab() {
+  if (!$("ps-form").innerHTML.trim()) { $("ps-form").innerHTML = psFieldsHtml("ps-form"); psWire("ps-form"); psApply("ps-form", {}); }
+  const results = await api("/api/results");
+  const keep = $("ps-from").value;
+  $("ps-from").innerHTML = '<option value="">— nenhuma, só os IPs abaixo —</option>' +
+    results.map(r => `<option value="${esc(r.scan_id)}">${esc(r.targets.join(", "))} (${esc(r.scan_id)})</option>`).join("");
+  if (keep) $("ps-from").value = keep;
+  pollPortJobs(); loadPortscans();
+}
+async function psLoadIpsFrom(scanId) {
+  try {
+    const r = await api(`/api/results/${encodeURIComponent(scanId)}/ip-candidates`);
+    $("ps-ips").value = r.ips.join("\n");
+    $("ps-notes").innerHTML = r.notes.map(n => `<p class="msg err">${esc(n)}</p>`).join("");
+    say("ps-msg", r.ips.length ? `${r.ips.length} IP(s) carregados.` : "Esta análise não tem IPs conhecidos.", true);
+  } catch (e) { say("ps-msg", e.message); }
+}
+$("ps-load").onclick = () => { const id = $("ps-from").value; if (!id) { say("ps-msg", "Escolha uma análise guardada."); return; } psLoadIpsFrom(id); };
+$("ps-preview").onclick = async () => {
+  try {
+    if (!$("ps-ips").value.trim()) throw new Error("Indique pelo menos um IP.");
+    const r = await api("/api/port-scan/preview", "POST", {ips: $("ps-ips").value, options: psRead("ps-form")});
+    let out = `<code class="cmd">${esc(r.command_text)}</code>`;
+    if (!r.nmap_installed) out += `<p class="msg err">O nmap não está instalado nesta máquina; vai ser usado um scanner interno, mais limitado (sem UDP, SYN, SO, MAC/IP falsificados, decoys ou fragmentação).</p>`;
+    out += r.warnings.map(w => `<p class="msg err">${esc(w)}</p>`).join("");
+    $("ps-preview-out").innerHTML = out;
+  } catch (e) { say("ps-msg", e.message); }
+};
+$("ps-go").onclick = async () => {
+  try {
+    if (!$("ps-ips").value.trim()) throw new Error("Indique pelo menos um IP.");
+    await api("/api/port-scan", "POST", {ips: $("ps-ips").value, options: psRead("ps-form"), authorized: $("ps-auth").checked,
+      source_scan_id: $("ps-from").value || null});
+    say("ps-msg", "Varrimento iniciado em segundo plano.", true); pollPortJobs();
+  } catch (e) { say("ps-msg", e.message); }
+};
+async function pollPortJobs() {
+  let list = [];
+  try { list = (await api("/api/jobs")).filter(j => "portscan_id" in j); } catch (e) { return; }
+  $("ps-jobs").innerHTML = !list.length ? '<div class="empty">Nenhum varrimento a correr.</div>' :
+    '<div class="tw"><table><tr><th>Início</th><th>Alvos</th><th>Estado</th><th></th></tr>' + list.map(j => {
+      const running = j.status === "a correr";
+      return `<tr><td>${esc(j.started_at.replace("T", " "))}</td><td>${j.targets.map(esc).join(", ")}</td>
+        <td>${running ? '<span class="spin"></span>' : ""}${esc(j.status)}${esc(j.error ? ": " + j.error : "")}${running ? `<br><span class="hint">${esc(j.progress.portas || "")}</span>` : ""}</td>
+        <td>${j.portscan_id ? `<button class="s" data-openps="${esc(j.portscan_id)}">Ver resultado</button>` : ""}</td></tr>`;
+    }).join("") + "</table></div>";
+  $("ps-jobs").querySelectorAll("[data-openps]").forEach(b => b.onclick = () => openPortscan(b.dataset.openps));
+  list.forEach(j => { if (j.status !== "a correr" && !psSeenDone.has(j.id)) { psSeenDone.add(j.id); if (!psFirstJobs) loadPortscans(); } });
+  psFirstJobs = false;
+}
+setInterval(pollPortJobs, 1500);
+async function loadPortscans() {
+  const list = await api("/api/portscans");
+  $("ps-list").innerHTML = !list.length ? '<div class="empty">Ainda não há varrimentos guardados.</div>' :
+    '<div class="tw"><table><tr><th>Data</th><th>Alvos</th><th>Motor</th><th>Modo</th><th>Portas abertas</th><th></th></tr>' + list.map(r =>
+    `<tr><td>${esc((r.started_at || "").replace("T", " ").slice(0, 16))}${r.source_scan_id ? `<br><span class="hint">de ${esc(r.source_scan_id)}</span>` : ""}</td>
+     <td>${r.targets.map(esc).join(", ")}</td><td>${esc(r.engine || "-")}</td><td>${esc(r.mode || "-")}</td><td>${esc(r.open_ports)}</td>
+     <td style="white-space:nowrap"><button class="s" data-openps="${esc(r.id)}">Abrir</button> <button class="s d" data-rmps="${esc(r.id)}">Apagar</button></td></tr>`).join("") + "</table></div>";
+  $("ps-list").querySelectorAll("[data-openps]").forEach(b => b.onclick = () => openPortscan(b.dataset.openps));
+  $("ps-list").querySelectorAll("[data-rmps]").forEach(b => b.onclick = async () => { if (confirm("Apagar este varrimento?")) { await api("/api/portscans/" + b.dataset.rmps, "DELETE"); loadPortscans(); } });
+}
+function portsResultHtml(result) {
+  if (!result) return '<div class="empty">Sem resultado.</div>';
+  let h = `<p class="hint">Motor: ${esc(result.engine)} · alvos: ${result.targets.map(esc).join(", ")}</p>`;
+  for (const host of result.hosts || []) {
+    const open = (host.ports || []).filter(x => x.state === "open").sort((a, b) => a.port - b.port);
+    h += `<h3 style="margin:14px 0 4px">${esc(host.ip)} <span class="hint">(${esc(host.status)})</span></h3>`;
+    h += open.length ? '<div class="tw"><table><tr><th>Porta</th><th>Serviço</th><th>Produto/versão</th></tr>' +
+      open.map(x => `<tr><td>${x.port}/${esc(x.protocol)}</td><td>${esc(x.service || "-")}</td><td>${esc([x.product, x.version].filter(Boolean).join(" ")) || "-"}</td></tr>`).join("") + "</table></div>"
+      : '<div class="empty">Nenhuma porta aberta nas testadas.</div>';
+    for (const g of host.os_guesses || []) h += `<p class="hint">SO provável: ${esc(g.name)} (${esc(g.accuracy)}%)</p>`;
+  }
+  if (result.diff && result.diff.length) h += '<h3 style="margin:14px 0 4px">Mudou desde o último varrimento</h3><ul>' + result.diff.map(n => `<li>${esc(n)}</li>`).join("") + "</ul>";
+  if (result.warnings && result.warnings.length) h += '<div class="warnbox">' + result.warnings.map(esc).join("<br>") + "</div>";
+  if (result.commands) h += '<code class="cmd">' + result.commands.map(cmd => esc(cmd.join(" "))).join("\n") + "</code>";
+  return h;
+}
+async function openPortscan(id) {
+  const r = await api("/api/portscans/" + encodeURIComponent(id));
+  $("ps-detail").innerHTML = `<div class="card"><div class="acts" style="margin:0 0 12px"><button class="s" id="ps-back">← Voltar</button></div>
+    <h2>Varrimento ${esc(r.id)}</h2>${portsResultHtml(r.result)}</div>`;
+  $("ps-detail").hidden = false;
+  $("ps-back").onclick = () => { $("ps-detail").hidden = true; };
+  window.scrollTo(0, 0);
+}
 
 // ---------- agendamento
 function scKind() { const k = $("sc-kind").value; $("sc-days-w").hidden = k !== "weekly"; $("sc-date-w").hidden = k !== "once"; $("sc-day-w").hidden = k !== "monthly"; }
@@ -319,7 +533,7 @@ async function openResult(id) {
   let h = `<div class="card"><div class="acts" style="margin:0 0 12px"><button class="s" id="back">← Voltar à lista</button>
     <a href="${base}pdf?download=1"><button class="s">PDF</button></a><a href="${base}html" target="_blank" rel="noopener"><button class="s">HTML em separador grande</button></a>
     <a href="${base}md?download=1"><button class="s">Markdown</button></a><a href="${base}json?download=1"><button class="s">JSON</button></a>
-    <button class="s" id="mail-now">Enviar por e-mail</button><span class="msg" id="res-msg"></span></div>
+    <button class="s" id="mail-now">Enviar por e-mail</button><button class="s" id="ips-now">Analisar IPs</button><span class="msg" id="res-msg"></span></div>
     <h2>Análise ${esc(r.scan_id)}</h2><p class="hint">${esc((r.started_at || "").replace("T", " "))} · fluxo ${esc(r.config?.preset)}${r.email ? (r.email.sent ? " · relatório enviado para " + esc(r.email.to.join(", ")) : " · envio falhou: " + esc(r.email.error)) : ""}</p></div>`;
   for (const t of r.targets) {
     const s = t.summary;
@@ -328,6 +542,8 @@ async function openResult(id) {
       <div class="hint">${esc((t.modules_run || []).join(", "))} · ${esc(t.duration_seconds)} s</div></div>
       ${Object.entries(t.errors || {}).map(([k, v]) => `<p class="msg err">Erro em ${esc(k)}: ${esc(v)}</p>`).join("")}
       ${(t.tech?.technologies || []).length ? "<p>" + t.tech.technologies.map(x => `<span class="pill">${esc(x.name)}${x.version ? " " + esc(x.version) : ""}</span>`).join("") + "</p>" : ""}
+      ${t.ports ? "<p><b>Portas:</b> " + (t.ports.hosts || []).flatMap(hh => (hh.ports || []).filter(pp => pp.state === "open").map(pp =>
+        `<span class="pill">${esc(hh.ip)}:${pp.port}/${esc(pp.protocol)} ${esc(pp.service || "")}</span>`)).join("") + "</p>" : ""}
       ${s.findings.length ? '<div class="tw"><table><tr><th>Gravidade</th><th>Área</th><th>O que foi encontrado</th><th>Como corrigir</th></tr>' +
         s.findings.map(f => `<tr><td class="sev ${esc(f.severity)}">${SEV[f.severity]}</td><td>${esc(f.area)}</td><td>${esc(f.text)}</td><td>${esc(f.fix)}</td></tr>`).join("") + "</table></div>" : '<div class="empty">Sem achados.</div>'}</div>`;
   }
@@ -338,6 +554,12 @@ async function openResult(id) {
     const to = prompt("Enviar o relatório para:", META.settings.report.email_to || ""); if (!to) return;
     say("res-msg", "A enviar…", true);
     try { const x = await api(`/api/results/${encodeURIComponent(id)}/email`, "POST", {to}); say("res-msg", "Enviado para " + x.sent.join(", ") + ".", true); } catch (e) { say("res-msg", e.message); }
+  };
+  $("ips-now").onclick = async () => {
+    show("portas");
+    await loadPortsTab();
+    $("ps-from").value = id;
+    await psLoadIpsFrom(id);
   };
   window.scrollTo(0, 0);
 }
@@ -398,8 +620,11 @@ async function loadMeta() { META = await api("/api/meta"); renderFlows(); render
   $("nav").innerHTML = TABS.map(([k, l]) => `<button id="n-${k}">${l}</button>`).join("");
   TABS.forEach(([k]) => $("n-" + k).onclick = () => show(k));
   META = await api("/api/meta");
+  PS_META = await api("/api/port-scan/meta");
   $("ver").textContent = "v" + META.version + " · footprinting defensivo";
-  $("fe-mods").innerHTML = Object.entries(META.modules).map(([k, d]) => `<label class="chk"><input type="checkbox" value="${esc(k)}" checked><span><b>${esc(k)}</b><small>${esc(d)}</small></span></label>`).join("");
+  $("fe-mods").innerHTML = Object.entries(META.modules).map(([k, d]) => `<label class="chk"><input type="checkbox" value="${esc(k)}" ${k === "ports" ? "" : "checked"}><span><b>${esc(k)}</b><small>${esc(d)}</small></span></label>`).join("");
+  $("fe-mods").querySelectorAll("input").forEach(i => i.onchange = updateFeModsVisibility);
+  $("fe-ports").innerHTML = psFieldsHtml("fe-ports"); psWire("fe-ports"); psApply("fe-ports", {});
   $("sc-days").innerHTML = DAYS.map((d, i) => `<label><input type="checkbox" value="${i}" ${i === 0 ? "checked" : ""}>${d}</label>`).join("");
   renderFlows(); renderReport(); renderSettings(); scKind(); pollJobs();
   const h = location.hash.slice(1); show(TABS.some(([k]) => k === h) ? h : "analisar");

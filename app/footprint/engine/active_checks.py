@@ -27,11 +27,25 @@ async def _get(client: httpx.AsyncClient, url: str) -> httpx.Response | None:
         return None
 
 
+PROBE_EXTENSIONS = ("php", "aspx", "jsp")
+
+
+async def fetch_error_pages(client: httpx.AsyncClient, base_url: str) -> dict[str, httpx.Response | None]:
+    """Pede URLs aleatórios que não existem: a página de erro costuma revelar o servidor e o motor."""
+    p = urlparse(base_url)
+    root = f"{p.scheme}://{p.netloc}"
+    token = uuid.uuid4().hex
+    keys = ["generic", *PROBE_EXTENSIONS]
+    urls = [f"{root}/{token}-nao-existe"] + [f"{root}/{token}-nao-existe.{e}" for e in PROBE_EXTENSIONS]
+    return dict(zip(keys, await asyncio.gather(*(_get(client, u) for u in urls))))
+
+
 async def active_checks(client: httpx.AsyncClient, base_url: str) -> dict[str, Any]:
     p = urlparse(base_url)
     root = f"{p.scheme}://{p.netloc}"
-    responses = await asyncio.gather(*(_get(client, f"{root}/{f}") for f in WELL_KNOWN),
-                                     _get(client, f"{root}/{uuid.uuid4().hex}-nao-existe"))
+    *responses, error_pages = await asyncio.gather(*(_get(client, f"{root}/{f}") for f in WELL_KNOWN),
+                                                   fetch_error_pages(client, base_url))
+    responses.append(error_pages["generic"])
     files: dict[str, Any] = {}
     for name, r in zip(WELL_KNOWN, responses):
         ok = bool(r is not None and r.status_code == 200 and
@@ -79,4 +93,5 @@ async def active_checks(client: httpx.AsyncClient, base_url: str) -> dict[str, A
                          ", ".join(files["robots.txt"]["sensitive_paths"][:8])})
     if error_page.get("version"):
         findings.append({"severity": "media", "text": f"A página de erro revela {error_page['signature']} {error_page['version']}."})
-    return {"files": files, "error_page": error_page, "has_security_txt": has_security, "findings": findings}
+    return {"files": files, "error_page": error_page, "has_security_txt": has_security, "findings": findings,
+            "_error_pages": error_pages}

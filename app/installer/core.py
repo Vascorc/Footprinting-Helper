@@ -46,6 +46,7 @@ class Options:
     desktop_shortcut: bool = True
     menu_shortcut: bool = True
     js_support: bool = False
+    install_nmap: bool = True
     run_tests: bool = True
 
 
@@ -69,6 +70,8 @@ def plan(opts: Options) -> list[Stage]:
               Stage("app", "Instalar o Footprinting Helper", 8)]
     if opts.js_support:
         stages.append(Stage("js", "Suporte para JavaScript (Chromium)", 30))
+    if opts.install_nmap:
+        stages.append(Stage("nmap", "Verificar o nmap (análise de IP)", 10))
     stages.append(Stage("shortcuts", "Criar atalhos", 4))
     stages.append(Stage("verify", "Verificar a instalação", 14 if opts.run_tests else 6))
     return stages
@@ -232,6 +235,63 @@ def make_shortcuts(opts: Options, runner: Runner, log: Callable[[str], None]) ->
     return made
 
 
+# --------------------------------------------------------------------------- nmap (análise de IP)
+def _nmap_installed() -> bool:
+    """Deteção autónoma (o instalador corre antes de haver qualquer dependência instalada)."""
+    if shutil.which("nmap"):
+        return True
+    if IS_WIN:
+        return any(Path(c).exists() for c in (r"C:\Program Files (x86)\Nmap\nmap.exe", r"C:\Program Files\Nmap\nmap.exe"))
+    return False
+
+
+def install_nmap(runner: Runner, log: Callable[[str], None]) -> str | None:
+    """Tenta instalar o nmap (opcional: o varrimento de portas funciona sem ele, com um scanner interno mais
+    limitado). Nunca levanta InstallError: uma falha aqui fica só como aviso no fim da instalação."""
+    if _nmap_installed():
+        log("nmap já está instalado.")
+        return None
+    if IS_WIN:
+        if not shutil.which("winget"):
+            return ("O nmap não foi instalado automaticamente (sem o winget nesta máquina). Instale-o de "
+                    "https://nmap.org/download.html para poder usar o varrimento de portas (funciona sem ele, "
+                    "com um scanner interno mais limitado).")
+        log("A instalar o Npcap e o nmap com o winget…")
+        for pkg in ("Insecure.Npcap", "Insecure.Nmap"):
+            code, tail = runner.run(["winget", "install", "--id", pkg, "-e", "--silent", "--accept-package-agreements",
+                                     "--accept-source-agreements"], log)
+            if code != 0 and not _nmap_installed():
+                return (f"Não foi possível instalar {pkg} com o winget (veja os detalhes). Instale o nmap de "
+                        "https://nmap.org/download.html para usar o varrimento de portas.")
+        return None if _nmap_installed() else ("O winget terminou sem erro mas o nmap não ficou acessível. Pode ser "
+                                               "preciso reiniciar a sessão, ou instalá-lo de https://nmap.org/download.html.")
+    if IS_MAC:
+        if not shutil.which("brew"):
+            return ("O nmap não foi instalado automaticamente (sem o Homebrew nesta máquina). Instale-o com "
+                    "'brew install nmap' (ver https://brew.sh) para usar o varrimento de portas.")
+        log("A instalar o nmap com o Homebrew…")
+        code, tail = runner.run(["brew", "install", "nmap"], log)
+        return None if code == 0 or _nmap_installed() else "Não foi possível instalar o nmap com o Homebrew (veja os detalhes)."
+    # Linux: só funciona sem pedir a password se já se correr como root (ex.: dentro de um contentor); senão
+    # dizemos ao utilizador o comando exato a correr, porque não há forma de pedir a password sem um terminal.
+    managers = (("apt-get", ["apt-get", "install", "-y", "nmap"], "sudo apt install nmap"),
+                ("dnf", ["dnf", "install", "-y", "nmap"], "sudo dnf install nmap"),
+                ("yum", ["yum", "install", "-y", "nmap"], "sudo yum install nmap"),
+                ("pacman", ["pacman", "-S", "--noconfirm", "nmap"], "sudo pacman -S nmap"),
+                ("zypper", ["zypper", "install", "-y", "nmap"], "sudo zypper install nmap"))
+    for binname, cmd, hint in managers:
+        if shutil.which(binname):
+            log(f"A tentar instalar o nmap com {binname}…")
+            code, tail = runner.run(cmd, log)
+            if code == 0 or _nmap_installed():
+                return None
+            return (f"Não foi possível instalar o nmap automaticamente (precisa de privilégios de root). Corra "
+                    f"'{hint}' num terminal para usar o varrimento de portas; sem ele funciona com um scanner "
+                    "interno mais limitado.")
+    return ("O nmap não está instalado e não foi possível detetar o gestor de pacotes. Instale-o com o gestor da "
+            "sua distribuição (ex.: 'sudo apt install nmap') para usar o varrimento de portas.")
+
+
 # --------------------------------------------------------------------------- instalação
 def install(opts: Options, emit: Emit) -> Result:
     """Faz a instalação inteira. Levanta InstallError se algo falhar."""
@@ -331,6 +391,17 @@ def install(opts: Options, emit: Emit) -> Result:
             result.warnings.append("Não foi possível instalar o Chromium; o crawler funciona, mas sem renderizar JavaScript.")
         part("js", 1)
 
+    # 5c. opcional: nmap, para o varrimento de portas (módulo "Análise de IP"); nunca é fatal
+    if opts.install_nmap:
+        start("nmap")
+        try:
+            warning = install_nmap(runner, log)
+            if warning:
+                result.warnings.append(warning)
+        except Exception as exc:
+            result.warnings.append(f"Não foi possível verificar/instalar o nmap: {exc}")
+        part("nmap", 1)
+
     # 6. atalhos
     start("shortcuts")
     if not IS_WIN:
@@ -388,7 +459,7 @@ def windows_unshortcut_script(target: str) -> str:
         "  }", "} }"])
 
 
-DATA_ITEMS = ("settings.json", "results", "reports", "ui", "footprint.lock")   # o que a aplicação grava em dados
+DATA_ITEMS = ("settings.json", "results", "reports", "portscans", "ui", "footprint.lock")   # o que a aplicação grava em dados
 
 
 def data_paths() -> list[Path]:

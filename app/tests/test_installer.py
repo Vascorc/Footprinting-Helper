@@ -11,6 +11,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "installer"))
 import core  # noqa: E402
 
 
+class FakeRunner:
+    """Substitui core.Runner nos testes: não chega a correr nenhum processo a sério."""
+
+    def __init__(self, results, record=None):
+        self.results = list(results)
+        self.calls = record if record is not None else []
+
+    def run(self, cmd, on_line, env_extra=None):
+        self.calls.append(cmd)
+        code, tail = self.results.pop(0) if self.results else (0, [])
+        for line in tail:
+            on_line(line)
+        return code, tail
+
+
 class InstallerTests(unittest.TestCase):
     def test_plan_weights_positive(self):
         for js in (False, True):
@@ -33,6 +48,65 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("python3-venv", core.friendly_error(["ensurepip is not available"], "X"))
         self.assertIn("disco", core.friendly_error(["No space left on device"], "X"))
         self.assertIn("detalhes", core.friendly_error(["???"], "X"))
+
+    def test_nmap_stage_is_in_plan_and_optional(self):
+        base = [s.key for s in core.plan(core.Options(install_nmap=False))]
+        full = [s.key for s in core.plan(core.Options(install_nmap=True))]
+        self.assertNotIn("nmap", base)
+        self.assertIn("nmap", full)
+
+    def test_portscans_data_is_wiped_on_uninstall(self):
+        self.assertIn("portscans", core.DATA_ITEMS)
+
+    def test_install_nmap_skips_when_already_installed(self):
+        with mock.patch.object(core, "_nmap_installed", return_value=True):
+            runner = FakeRunner([(0, [])])
+            self.assertIsNone(core.install_nmap(runner, lambda l: None))
+            self.assertEqual(runner.calls, [])  # não corre comando nenhum
+
+    def test_install_nmap_windows_without_winget(self):
+        with mock.patch.object(core, "_nmap_installed", return_value=False), \
+             mock.patch.object(core, "IS_WIN", True), mock.patch.object(core, "IS_MAC", False), \
+             mock.patch.object(core.shutil, "which", return_value=None):
+            msg = core.install_nmap(FakeRunner([]), lambda l: None)
+        self.assertIn("nmap.org", msg)
+
+    def test_install_nmap_windows_with_winget_succeeds(self):
+        calls = []
+
+        def fake_nmap_installed():
+            return len(calls) >= 2   # só fica "instalado" depois dos dois pacotes (Npcap + Nmap)
+
+        with mock.patch.object(core, "_nmap_installed", side_effect=fake_nmap_installed), \
+             mock.patch.object(core, "IS_WIN", True), mock.patch.object(core, "IS_MAC", False), \
+             mock.patch.object(core.shutil, "which", side_effect=lambda b: "/usr/bin/winget" if b == "winget" else None):
+            runner = FakeRunner([(0, []), (0, [])], record=calls)
+            msg = core.install_nmap(runner, lambda l: None)
+        self.assertIsNone(msg)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("Insecure.Npcap", calls[0])
+        self.assertIn("Insecure.Nmap", calls[1])
+
+    def test_install_nmap_macos_without_brew(self):
+        with mock.patch.object(core, "_nmap_installed", return_value=False), \
+             mock.patch.object(core, "IS_WIN", False), mock.patch.object(core, "IS_MAC", True), \
+             mock.patch.object(core.shutil, "which", return_value=None):
+            msg = core.install_nmap(FakeRunner([]), lambda l: None)
+        self.assertIn("brew", msg)
+
+    def test_install_nmap_linux_falls_back_to_manual_instructions_on_failure(self):
+        with mock.patch.object(core, "_nmap_installed", return_value=False), \
+             mock.patch.object(core, "IS_WIN", False), mock.patch.object(core, "IS_MAC", False), \
+             mock.patch.object(core.shutil, "which", side_effect=lambda b: "/usr/bin/apt-get" if b == "apt-get" else None):
+            msg = core.install_nmap(FakeRunner([(1, ["Permission denied"])]), lambda l: None)
+        self.assertIn("sudo apt install nmap", msg)
+
+    def test_install_nmap_linux_no_known_manager(self):
+        with mock.patch.object(core, "_nmap_installed", return_value=False), \
+             mock.patch.object(core, "IS_WIN", False), mock.patch.object(core, "IS_MAC", False), \
+             mock.patch.object(core.shutil, "which", return_value=None):
+            msg = core.install_nmap(FakeRunner([]), lambda l: None)
+        self.assertIn("gestor de pacotes", msg)
 
     def test_desktop_entry(self):
         t = core.desktop_entry_text("/a b/py", "/a b", "/a b/i.png")

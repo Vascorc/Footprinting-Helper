@@ -5,6 +5,7 @@ import re
 import threading
 import webbrowser
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +13,9 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 
 from .. import __version__, storage
-from ..config import MODULES, REPORT_SECTIONS
+from ..config import MODULES, PortScanOptions, REPORT_SECTIONS
 from ..engine.email_analysis import analyze_email
+from ..engine.port_scan import PORT_PRESETS, TIMING_LABELS, capabilities as port_scan_capabilities, preview_command
 from ..pipeline import all_flows, config_for, jobs
 from ..reports import builder
 from ..reports.mailer import MailError, send_report
@@ -178,7 +180,8 @@ def save_flow(key: str, payload: dict = Body(...)) -> dict[str, Any]:
     s["flows"][key] = {"label": str(payload.get("label") or key)[:60], "description": str(payload.get("description", ""))[:200],
                        "modules": modules, "crawl_depth": max(0, min(5, int(payload.get("crawl_depth", 2)))),
                        "crawl_max_pages": max(1, min(500, int(payload.get("crawl_max_pages", 40)))),
-                       "render_js": bool(payload.get("render_js"))}
+                       "render_js": bool(payload.get("render_js")),
+                       "port_scan": asdict(PortScanOptions.from_dict(payload.get("port_scan")))}
     storage.save_settings(s)
     return s["flows"][key]
 
@@ -201,6 +204,88 @@ def set_default_flow(key: str) -> dict[str, str]:
     s["default_flow"] = key
     storage.save_settings(s)
     return {"default_flow": key}
+
+
+# ---- análise de IP (varrimento de portas) ----------------------------------
+def _ip_candidates(result: dict[str, Any]) -> dict[str, Any]:
+    ips: list[str] = []
+    notes: list[str] = []
+    for t in result.get("targets", []):
+        for ip in (t.get("http") or {}).get("server_ips") or []:
+            if ip not in ips:
+                ips.append(ip)
+        for recs in (t.get("dns") or {}).get("records", {}).values():
+            for ip in recs.get("A", []) + recs.get("AAAA", []):
+                if ip not in ips:
+                    ips.append(ip)
+        if any("intermediário" in w for w in (t.get("tech") or {}).get("warnings", [])):
+            notes.append("A deteção de tecnologias indica um CDN/proxy à frente do site: o IP pode não ser o "
+                         "servidor de origem.")
+    return {"ips": ips, "notes": notes}
+
+
+@app.get("/api/port-scan/meta")
+def port_scan_meta() -> dict[str, Any]:
+    caps = port_scan_capabilities()
+    return {"presets": PORT_PRESETS, "timing_labels": TIMING_LABELS, "capabilities": caps,
+            "default_options": asdict(PortScanOptions())}
+
+
+@app.get("/api/results/{scan_id}/ip-candidates")
+def ip_candidates(scan_id: str) -> dict[str, Any]:
+    r = storage.load_result(scan_id)
+    if not r:
+        raise HTTPException(404, "Análise não encontrada.")
+    return _ip_candidates(r)
+
+
+def _parse_ips(value: Any) -> list[str]:
+    items = re.split(r"[\s,;]+", value) if isinstance(value, str) else list(value or [])
+    return [t.strip() for t in items if t and t.strip()]
+
+
+@app.post("/api/port-scan/preview")
+def port_scan_preview(payload: dict = Body(...)) -> dict[str, Any]:
+    ips = _parse_ips(payload.get("ips"))
+    if not ips:
+        raise HTTPException(400, "Indique pelo menos um IP ou nome.")
+    options = PortScanOptions.from_dict(payload.get("options"))
+    caps = port_scan_capabilities()
+    return {**preview_command(options, ips, caps["elevated"]), "nmap_capabilities": caps}
+
+
+@app.post("/api/port-scan")
+def start_port_scan(payload: dict = Body(...)) -> dict[str, Any]:
+    if not payload.get("authorized"):
+        raise HTTPException(400, "Confirme que tem autorização para analisar estes IPs.")
+    ips = _parse_ips(payload.get("ips"))
+    if not ips:
+        raise HTTPException(400, "Indique pelo menos um IP ou nome.")
+    if len(ips) > 64:
+        raise HTTPException(400, "No máximo 64 alvos por varrimento.")
+    options = PortScanOptions.from_dict({**(payload.get("options") or {}), "enabled": True})
+    source_scan_id = payload.get("source_scan_id") or None
+    if source_scan_id and not storage.load_result(source_scan_id):
+        raise HTTPException(404, "Análise de origem não encontrada.")
+    return {"job_id": jobs.start_port_scan(ips, options, source_scan_id)}
+
+
+@app.get("/api/portscans")
+def list_portscans() -> list[dict[str, Any]]:
+    return storage.list_portscans()
+
+
+@app.get("/api/portscans/{scan_id}")
+def get_portscan(scan_id: str) -> dict[str, Any]:
+    r = storage.load_portscan(scan_id)
+    if not r:
+        raise HTTPException(404, "Varrimento não encontrado.")
+    return r
+
+
+@app.delete("/api/portscans/{scan_id}")
+def remove_portscan(scan_id: str) -> dict[str, bool]:
+    return {"deleted": storage.delete_portscan(scan_id)}
 
 
 # ---- agendamentos ---------------------------------------------------------

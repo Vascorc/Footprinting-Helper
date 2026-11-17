@@ -15,6 +15,8 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 SCHEDULES_FILE = DATA_DIR / "schedules.json"
 REPORTS_DIR = DATA_DIR / "reports"
 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+PORTSCANS_DIR = DATA_DIR / "portscans"
+PORTSCANS_DIR.mkdir(parents=True, exist_ok=True)
 
 DEFAULT_REPORT = {
     "sections": list(REPORT_SECTIONS.keys()),
@@ -122,6 +124,57 @@ def delete_result(scan_id: str) -> bool:
     for f in REPORTS_DIR.glob(f"{path.stem}.*"):
         f.unlink()
     return True
+
+
+# ---- varrimentos de portas --------------------------------------------------
+# Guardados à parte dos resultados do site (storage de "ports" junta-se no resultado quando a análise de
+# IP parte de uma análise já guardada, mas também pode correr sozinha, só com IPs).
+def save_portscan(record: dict[str, Any]) -> dict[str, Any]:
+    record = dict(record)
+    record.setdefault("id", uuid.uuid4().hex[:10])
+    _write(PORTSCANS_DIR / f"{record['id']}.json", record)
+    return record
+
+
+def list_portscans() -> list[dict[str, Any]]:
+    out = []
+    for path in sorted(PORTSCANS_DIR.glob("*.json"), reverse=True):
+        r = _read(path, None)
+        if not r:
+            continue
+        scan = r.get("result") or {}
+        out.append({
+            "id": r.get("id", path.stem), "started_at": r.get("started_at"), "targets": r.get("targets", []),
+            "mode": (r.get("options") or {}).get("mode"), "engine": scan.get("engine"),
+            "source_scan_id": r.get("source_scan_id"),
+            "open_ports": sum(1 for h in scan.get("hosts", []) for p in h.get("ports", []) if p.get("state") == "open"),
+        })
+    return out
+
+
+def load_portscan(scan_id: str) -> dict[str, Any] | None:
+    path = PORTSCANS_DIR / f"{Path(scan_id).name}.json"
+    return _read(path, None) if path.exists() else None
+
+
+def delete_portscan(scan_id: str) -> bool:
+    path = PORTSCANS_DIR / f"{Path(scan_id).name}.json"
+    if not path.exists():
+        return False
+    path.unlink()
+    return True
+
+
+def latest_portscan_for(ips: list[str]) -> dict[str, Any] | None:
+    """O varrimento mais recente feito exatamente a este conjunto de IPs (para comparar o que mudou)."""
+    target = set(ips)
+    best = None
+    for path in sorted(PORTSCANS_DIR.glob("*.json"), reverse=True):
+        r = _read(path, None)
+        if r and set(r.get("targets", [])) == target:
+            best = r
+            break
+    return best
 
 
 # ---- agendamentos ---------------------------------------------------------

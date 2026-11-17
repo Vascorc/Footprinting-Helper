@@ -27,7 +27,52 @@ MODULES: dict[str, str] = {
     "crawler": "Crawler/spider: percorre o site e lê metadados de documentos (PDF/Office)",
     "dns": "DNS: registos, servidores de nomes e teste de transferência de zona (AXFR)",
     "active": "Verificação ativa: robots.txt, sitemap.xml, security.txt, humans.txt, página 404",
+    "ports": "Análise de IP: varrimento de portas (nmap) sobre os IPs encontrados — mais intrusivo, pede confirmação",
 }
+
+
+# Opções do varrimento de portas (módulo "ports"). Os detalhes de cada campo (presets de portas, perfis de
+# tempo, o que cada opção avançada faz) estão documentados em engine/port_scan.py, que é quem os interpreta.
+@dataclass
+class PortScanOptions:
+    enabled: bool = False
+    mode: str = "furtivo"            # "furtivo" (intervalos, discreto) | "rajada" (nmap básico, rápido)
+    preset: str = "conhecidas"       # chave de engine.port_scan.PORT_PRESETS
+    custom_ports: str = ""           # usado quando preset == "personalizado" (ex.: "22,80,8000-8100")
+    protocol: str = "tcp"            # "tcp" | "udp" | "ambos"
+    scan_type: str = "auto"          # "auto" | "connect" | "syn" | "udp" | "ping"
+    timing_override: str = ""       # "" (segue o 'mode') | "T0".."T5"
+    scan_delay_ms: int = 0
+    max_rate: int = 0
+    host_timeout: int = 0            # segundos; 0 = sem limite explícito
+    randomize_hosts: bool = True
+    randomize_ports: bool = True
+    service_version: bool = True
+    os_detection: bool = False
+    scripts: str = "none"           # "none" | "basico" | "seguro"
+    source_port: int = 0
+    spoof_mac: str = "none"         # "none" | "random" | um MAC/prefixo de fabricante
+    decoys: list[str] = field(default_factory=list)      # IPs, "RND:N" ou "ME" (nmap -D)
+    fragment_packets: bool = False
+    mtu: int = 0
+    spoof_ip: str = ""              # -S: só para simulação/testar o próprio IDS (não traz resultados reais)
+    interface: str = ""             # -e: interface de rede a usar com --spoof-mac/-S/decoys
+    exclude_ips: list[str] = field(default_factory=list)
+    extra_ips: list[str] = field(default_factory=list)   # IPs a acrescentar aos descobertos por http/dns
+    max_targets: int = 5
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "PortScanOptions":
+        data = data or {}
+        allowed = {f for f in cls.__dataclass_fields__}
+        clean: dict[str, Any] = {k: v for k, v in data.items() if k in allowed}
+        for key in ("decoys", "exclude_ips", "extra_ips"):
+            if key in clean and not isinstance(clean[key], list):
+                clean[key] = [str(clean[key])] if clean[key] else []
+        try:
+            return cls(**clean)
+        except TypeError:
+            return cls()
 
 # Fluxos de procura predefinidos. O utilizador pode partir destes e ajustar na GUI.
 PRESETS: dict[str, dict[str, Any]] = {
@@ -59,6 +104,22 @@ PRESETS: dict[str, dict[str, Any]] = {
         "crawl_depth": 2,
         "crawl_max_pages": 60,
     },
+    "infra-portas": {
+        "label": "Infraestrutura e portas (furtivo)",
+        "description": "DNS, cabeçalhos HTTP e um varrimento discreto às portas de serviços conhecidos nos IPs encontrados.",
+        "modules": ["http", "dns", "active", "ports"],
+        "crawl_depth": 0,
+        "crawl_max_pages": 1,
+        "port_scan": {"enabled": True, "mode": "furtivo", "preset": "conhecidas"},
+    },
+    "infra-portas-rajada": {
+        "label": "Infraestrutura e portas (rajada)",
+        "description": "O mesmo que 'Infraestrutura e portas', mas com um varrimento nmap básico e rápido (modo rajada).",
+        "modules": ["http", "dns", "active", "ports"],
+        "crawl_depth": 0,
+        "crawl_max_pages": 1,
+        "port_scan": {"enabled": True, "mode": "rajada", "preset": "top1000"},
+    },
 }
 
 # Campos que podem entrar no relatório (página de seleção do relatório).
@@ -72,6 +133,7 @@ REPORT_SECTIONS: dict[str, str] = {
     "crawler": "Resultados do crawler e metadados de documentos",
     "dns": "Registos DNS e transferência de zona",
     "active": "Verificação ativa de ficheiros do servidor",
+    "ports": "Varrimento de portas: serviços e versões expostos nos IPs",
     "metodologia": "Metodologia e âmbito da análise",
 }
 
@@ -87,6 +149,7 @@ class ScanConfig:
     render_js: bool = False
     timeout: float = DEFAULT_TIMEOUT
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY
+    port_scan: PortScanOptions = field(default_factory=PortScanOptions)
 
     @classmethod
     def from_preset(cls, targets: list[str], preset: str = "completo", **overrides: Any) -> "ScanConfig":
@@ -97,8 +160,11 @@ class ScanConfig:
             preset=preset,
             crawl_depth=p.get("crawl_depth", 2),
             crawl_max_pages=p.get("crawl_max_pages", 40),
+            port_scan=PortScanOptions.from_dict(p.get("port_scan")),
         )
-        base.update(overrides)
+        base.update({k: v for k, v in overrides.items() if v is not None})
+        if isinstance(base.get("port_scan"), dict):
+            base["port_scan"] = PortScanOptions.from_dict(base["port_scan"])
         return cls(**base)
 
     def to_dict(self) -> dict[str, Any]:

@@ -7,11 +7,13 @@ from __future__ import annotations
 import asyncio
 import threading
 import uuid
+from dataclasses import asdict
 from datetime import datetime
 from typing import Any, Callable
 
 from . import storage
-from .config import MODULES, PRESETS, ScanConfig
+from .config import MODULES, PRESETS, PortScanOptions, ScanConfig
+from .engine.port_scan import PortScanError, diff_scans, scan_ips
 from .engine.scan import run_scan
 from .reports.builder import generate_reports
 from .reports.mailer import MailError, send_report
@@ -32,9 +34,40 @@ def config_for(targets: list[str], flow: str | None = None, **overrides: Any) ->
     params = dict(targets=targets, preset=flow if flow in flows else "completo",
                   modules=[m for m in f.get("modules", []) if m in MODULES],
                   crawl_depth=int(f.get("crawl_depth", 2)), crawl_max_pages=int(f.get("crawl_max_pages", 40)),
-                  render_js=bool(f.get("render_js", False)))
+                  render_js=bool(f.get("render_js", False)), port_scan=PortScanOptions.from_dict(f.get("port_scan")))
     params.update({k: v for k, v in overrides.items() if v is not None})
+    if isinstance(params.get("port_scan"), dict):
+        params["port_scan"] = PortScanOptions.from_dict(params["port_scan"])
     return ScanConfig(**params)
+
+
+def _record_portscan(targets: list[str], options: PortScanOptions, result: dict[str, Any],
+                     source_scan_id: str | None = None) -> dict[str, Any]:
+    """Compara com o último varrimento aos mesmos IPs (se houver) e guarda este como histórico próprio."""
+    previous = storage.latest_portscan_for(targets)
+    diff = diff_scans(previous.get("result") if previous else None, result)
+    if diff:
+        result["diff"] = diff
+    return storage.save_portscan({
+        "targets": targets, "options": asdict(options), "result": result, "source_scan_id": source_scan_id,
+        "started_at": datetime.now().isoformat(timespec="seconds"),
+    })
+
+
+async def run_port_scan(targets: list[str], options: PortScanOptions, source_scan_id: str | None = None,
+                        progress: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """Análise de IP isolada (não depende de uma análise de site): usada pelo CLI, pela GUI e pela web."""
+    result = await scan_ips(targets, options, progress=progress)
+    record = _record_portscan(result.get("targets", targets), options, result, source_scan_id)
+    if source_scan_id:
+        site = storage.load_result(source_scan_id)
+        if site:
+            for t in site.get("targets", []):
+                if t.get("host") in result.get("targets", []) or any(ip in result.get("targets", []) for ip in
+                                                                      (t.get("http", {}) or {}).get("server_ips", [])):
+                    t["ports"] = result
+            storage.update_result(site)
+    return record
 
 
 def execute(config: ScanConfig, report_options: dict[str, Any] | None = None,
@@ -46,6 +79,9 @@ def execute(config: ScanConfig, report_options: dict[str, Any] | None = None,
     if schedule_name:
         result["schedule_name"] = schedule_name
     storage.save_result(result)
+    for t in result.get("targets", []):
+        if t.get("ports") and t["ports"].get("targets"):
+            _record_portscan(t["ports"]["targets"], config.port_scan, t["ports"], result.get("scan_id"))
 
     if progress:
         progress("relatorio", "a gerar")
@@ -94,6 +130,34 @@ class JobManager:
             job["finished_at"] = datetime.now().isoformat(timespec="seconds")
 
         threading.Thread(target=work, name=f"scan-{job_id}", daemon=True).start()
+        return job_id
+
+    def start_port_scan(self, targets: list[str], options: PortScanOptions, source_scan_id: str | None = None) -> str:
+        job_id = uuid.uuid4().hex[:8]
+        job = {"id": job_id, "status": "a correr", "targets": targets, "flow": f"análise de IP ({options.mode})",
+               "started_at": datetime.now().isoformat(timespec="seconds"), "progress": {}, "log": [],
+               "scan_id": None, "portscan_id": None, "error": None, "schedule": None}
+        with self._lock:
+            self.jobs[job_id] = job
+
+        def on_progress(message: str) -> None:
+            job["progress"]["portas"] = message
+            job["log"].append(f"{datetime.now():%H:%M:%S} {message}")
+            del job["log"][:-200]
+
+        def work() -> None:
+            async def run() -> dict[str, Any]:
+                return await run_port_scan(targets, options, source_scan_id, on_progress)
+            try:
+                record = asyncio.run(run())
+                job.update(status="concluida", portscan_id=record["id"], scan_id=source_scan_id)
+            except PortScanError as exc:
+                job.update(status="falhou", error=str(exc))
+            except Exception as exc:
+                job.update(status="falhou", error=f"{type(exc).__name__}: {exc}")
+            job["finished_at"] = datetime.now().isoformat(timespec="seconds")
+
+        threading.Thread(target=work, name=f"ports-{job_id}", daemon=True).start()
         return job_id
 
     def list(self) -> list[dict[str, Any]]:

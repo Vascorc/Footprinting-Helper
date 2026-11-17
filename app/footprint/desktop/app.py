@@ -5,6 +5,7 @@ import asyncio
 import json
 import sys
 import threading
+from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable
@@ -12,16 +13,18 @@ from typing import Any, Callable
 from PySide6.QtCore import QLockFile, QObject, QSize, Qt, QTime, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QPainter, QPalette, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDateEdit, QFileDialog,
-                               QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-                               QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QStackedWidget, QStyle,
-                               QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser,
+from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDateEdit, QDialog,
+                               QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
+                               QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+                               QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QStackedWidget,
+                               QStyle, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser,
                                QTimeEdit, QVBoxLayout, QWidget)
 
 from .. import __version__, storage
-from ..config import DATA_DIR, MODULES, REPORT_SECTIONS
+from ..config import DATA_DIR, MODULES, PortScanOptions, REPORT_SECTIONS
 from ..engine.email_analysis import analyze_email
+from ..engine.port_scan import PORT_PRESETS, RISKY_PORTS, TIMING_LABELS, capabilities as port_scan_capabilities, preview_command
+from ..engine.scan import _collect_target_ips
 from ..pipeline import all_flows, config_for, jobs
 from ..reports import builder
 from ..reports.mailer import MailError, send_report
@@ -415,6 +418,281 @@ def parse_targets(text: str) -> list[str]:
     return [t for t in text.replace(",", "\n").replace(";", "\n").split() if t.strip()]
 
 
+def lines_of(widget: QPlainTextEdit) -> list[str]:
+    return [l.strip() for l in widget.toPlainText().splitlines() if l.strip()]
+
+
+class PortScanFieldSet(QWidget):
+    """Todas as opções do varrimento de portas (módulo "ports"): usado no editor de fluxos e no diálogo "Analisar IPs".
+
+    As opções de simulação de rede (MAC/IP falsificados, decoys, fragmentação) só têm efeito com o nmap instalado
+    e privilégios de administrador/root; sem isso o motor ignora-as e avisa — ver engine/port_scan.py.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+
+        form = QFormLayout()
+        self.mode = QComboBox()
+        self.mode.addItem("Furtivo (portas conhecidas, com intervalos — não disparar alarmes)", "furtivo")
+        self.mode.addItem("Rajada (nmap básico, rápido)", "rajada")
+        form.addRow("Modo:", self.mode)
+        self.preset = QComboBox()
+        for key, info in PORT_PRESETS.items():
+            self.preset.addItem(info["label"], key)
+        self.preset.currentIndexChanged.connect(self._update_visibility)
+        form.addRow("Portas:", self.preset)
+        self.custom_ports = QLineEdit()
+        self.custom_ports.setPlaceholderText("22,80,8000-8100")
+        self.custom_ports_label = QLabel("Lista personalizada:")
+        form.addRow(self.custom_ports_label, self.custom_ports)
+        self.protocol = QComboBox()
+        self.protocol.addItem("TCP", "tcp")
+        self.protocol.addItem("UDP", "udp")
+        self.protocol.addItem("Ambos", "ambos")
+        form.addRow("Protocolo:", self.protocol)
+        self.scan_type = QComboBox()
+        for label, key in (("Automático (o nmap escolhe)", "auto"), ("Connect (sem privilégios)", "connect"),
+                          ("SYN (precisa de administrador/root)", "syn"), ("UDP", "udp"),
+                          ("Só descobrir se responde (ping)", "ping")):
+            self.scan_type.addItem(label, key)
+        form.addRow("Tipo de varrimento:", self.scan_type)
+        self.scripts = QComboBox()
+        for label, key in (("Nenhum", "none"), ("Básico", "basico"), ("Seguro ('safe' do nmap)", "seguro")):
+            self.scripts.addItem(label, key)
+        form.addRow("Scripts (NSE):", self.scripts)
+        lay.addLayout(form)
+
+        self.service_version = QCheckBox("Identificar versão dos serviços")
+        self.os_detection = QCheckBox("Tentar identificar o sistema operativo (precisa de administrador/root)")
+        lay.addWidget(self.service_version)
+        lay.addWidget(self.os_detection)
+
+        adv = QGroupBox("Opções avançadas de tempo e alvos")
+        adv.setCheckable(True)
+        adv.setChecked(False)
+        af = QFormLayout(adv)
+        self.timing_override = QComboBox()
+        self.timing_override.addItem("Automático pelo modo", "")
+        for key, label in TIMING_LABELS.items():
+            self.timing_override.addItem(f"{key} — {label}", key)
+        af.addRow("Perfil de tempo:", self.timing_override)
+        self.scan_delay_ms = QSpinBox(maximum=600000, suffix=" ms")
+        af.addRow("Intervalo entre sondas:", self.scan_delay_ms)
+        self.max_rate = QSpinBox(maximum=1000000, suffix=" pacotes/s")
+        af.addRow("Taxa máxima:", self.max_rate)
+        self.host_timeout = QSpinBox(maximum=86400, suffix=" s")
+        af.addRow("Desistir de um alvo após:", self.host_timeout)
+        self.randomize_hosts = QCheckBox("Misturar a ordem dos alvos")
+        self.randomize_ports = QCheckBox("Misturar a ordem das portas")
+        af.addRow(self.randomize_hosts)
+        af.addRow(self.randomize_ports)
+        self.source_port = QSpinBox(maximum=65535)
+        af.addRow("Porta de origem:", self.source_port)
+        self.max_targets = QSpinBox(minimum=1, maximum=64, value=5)
+        af.addRow("Máx. de alvos:", self.max_targets)
+        self.exclude_ips = QLineEdit()
+        self.exclude_ips.setPlaceholderText("IPs a nunca analisar, separados por vírgula")
+        af.addRow("Excluir:", self.exclude_ips)
+        lay.addWidget(adv)
+
+        red = QGroupBox("Simulação de rede para red/blue team")
+        red.setCheckable(True)
+        red.setChecked(False)
+        rf = QFormLayout(red)
+        rf.addRow(hint("Só funcionam com o nmap e privilégios de administrador/root. O IP de origem falsificado não "
+                      "traz resultados reais: serve para gerar tráfego que o vosso IDS/IPS deve detetar."))
+        self.spoof_mac_mode = QComboBox()
+        self.spoof_mac_mode.addItem("Original", "none")
+        self.spoof_mac_mode.addItem("Aleatório", "random")
+        self.spoof_mac_mode.addItem("Personalizado…", "custom")
+        self.spoof_mac_mode.currentIndexChanged.connect(self._update_visibility)
+        rf.addRow("MAC de origem:", self.spoof_mac_mode)
+        self.spoof_mac_custom = QLineEdit()
+        self.spoof_mac_custom.setPlaceholderText("AA:BB:CC:DD:EE:FF ou nome do fabricante")
+        self.spoof_mac_label = QLabel("MAC/fabricante:")
+        rf.addRow(self.spoof_mac_label, self.spoof_mac_custom)
+        self.decoys = QLineEdit()
+        self.decoys.setPlaceholderText("RND:5, 198.51.100.7, ME")
+        rf.addRow("Decoys:", self.decoys)
+        self.fragment_packets = QCheckBox("Fragmentar pacotes")
+        rf.addRow(self.fragment_packets)
+        self.mtu = QSpinBox(maximum=9000)
+        rf.addRow("MTU personalizado:", self.mtu)
+        self.spoof_ip = QLineEdit()
+        self.spoof_ip.setPlaceholderText("198.51.100.9")
+        rf.addRow("IP de origem falsificado:", self.spoof_ip)
+        self.interface = QLineEdit()
+        self.interface.setPlaceholderText("eth0")
+        rf.addRow("Interface de rede:", self.interface)
+        lay.addWidget(red)
+        self.set_values({})
+
+    def _update_visibility(self) -> None:
+        custom = self.preset.currentData() == "personalizado"
+        self.custom_ports.setVisible(custom)
+        self.custom_ports_label.setVisible(custom)
+        custom_mac = self.spoof_mac_mode.currentData() == "custom"
+        self.spoof_mac_custom.setVisible(custom_mac)
+        self.spoof_mac_label.setVisible(custom_mac)
+
+    def values(self) -> PortScanOptions:
+        mac_mode = self.spoof_mac_mode.currentData()
+        spoof_mac = self.spoof_mac_custom.text().strip() or "none" if mac_mode == "custom" else mac_mode
+        decoys = [d.strip() for d in self.decoys.text().split(",") if d.strip()]
+        exclude = [d.strip() for d in self.exclude_ips.text().split(",") if d.strip()]
+        return PortScanOptions(
+            mode=self.mode.currentData(), preset=self.preset.currentData(), custom_ports=self.custom_ports.text().strip(),
+            protocol=self.protocol.currentData(), scan_type=self.scan_type.currentData(),
+            timing_override=self.timing_override.currentData(), scan_delay_ms=self.scan_delay_ms.value(),
+            max_rate=self.max_rate.value(), host_timeout=self.host_timeout.value(),
+            randomize_hosts=self.randomize_hosts.isChecked(), randomize_ports=self.randomize_ports.isChecked(),
+            service_version=self.service_version.isChecked(), os_detection=self.os_detection.isChecked(),
+            scripts=self.scripts.currentData(), source_port=self.source_port.value(), spoof_mac=spoof_mac,
+            decoys=decoys, fragment_packets=self.fragment_packets.isChecked(), mtu=self.mtu.value(),
+            spoof_ip=self.spoof_ip.text().strip(), interface=self.interface.text().strip(), exclude_ips=exclude,
+            max_targets=self.max_targets.value())
+
+    def set_values(self, data: dict[str, Any]) -> None:
+        o = PortScanOptions.from_dict(data)
+
+        def pick(combo: QComboBox, value: Any) -> None:
+            i = combo.findData(value)
+            combo.setCurrentIndex(i if i >= 0 else 0)
+
+        pick(self.mode, o.mode)
+        pick(self.preset, o.preset)
+        self.custom_ports.setText(o.custom_ports)
+        pick(self.protocol, o.protocol)
+        pick(self.scan_type, o.scan_type)
+        pick(self.scripts, o.scripts)
+        self.service_version.setChecked(o.service_version)
+        self.os_detection.setChecked(o.os_detection)
+        pick(self.timing_override, o.timing_override)
+        self.scan_delay_ms.setValue(o.scan_delay_ms)
+        self.max_rate.setValue(o.max_rate)
+        self.host_timeout.setValue(o.host_timeout)
+        self.randomize_hosts.setChecked(o.randomize_hosts)
+        self.randomize_ports.setChecked(o.randomize_ports)
+        self.source_port.setValue(o.source_port)
+        self.max_targets.setValue(o.max_targets)
+        self.exclude_ips.setText(", ".join(o.exclude_ips))
+        pick(self.spoof_mac_mode, o.spoof_mac if o.spoof_mac in ("none", "random") else "custom")
+        self.spoof_mac_custom.setText(o.spoof_mac if o.spoof_mac not in ("none", "random") else "")
+        self.decoys.setText(", ".join(o.decoys))
+        self.fragment_packets.setChecked(o.fragment_packets)
+        self.mtu.setValue(o.mtu)
+        self.spoof_ip.setText(o.spoof_ip)
+        self.interface.setText(o.interface)
+        self._update_visibility()
+
+
+class PortScanDialog(QDialog):
+    """Análise de IP isolada: escolhe os IPs, configura o varrimento, corre e mostra o resultado."""
+
+    def __init__(self, parent: QWidget, candidate_ips: list[str], notes: list[str], source_scan_id: str | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Analisar IPs")
+        self.resize(640, 720)
+        self.source_scan_id = source_scan_id
+        self.job_id: str | None = None
+        lay = QVBoxLayout(self)
+        caps = port_scan_capabilities()
+        notice = ("O varrimento de portas manda pacotes diretamente aos IPs indicados: é mais intrusivo do que o "
+                 "resto desta ferramenta. Use só em sistemas da sua organização ou com autorização escrita.")
+        if not caps["nmap_installed"]:
+            notice += "\nO nmap não está instalado nesta máquina; vai ser usado um scanner interno, mais limitado."
+        lay.addWidget(hint(notice))
+        for n in notes:
+            lay.addWidget(hint(n))
+        lay.addWidget(QLabel("IPs ou nomes (um por linha):"))
+        self.ips = QPlainTextEdit("\n".join(candidate_ips))
+        self.ips.setMaximumHeight(90)
+        lay.addWidget(self.ips)
+        self.fields = PortScanFieldSet()
+        lay.addWidget(scrollable(self.fields))
+        self.authorized = QCheckBox(AUTH_TEXT)
+        lay.addWidget(self.authorized)
+        self.output = QPlainTextEdit()
+        self.output.setReadOnly(True)
+        self.output.setMaximumHeight(140)
+        lay.addWidget(self.output)
+        self.table = make_table(["IP", "Estado", "Porta", "Serviço", "Produto/versão"])
+        lay.addWidget(self.table, 1)
+        row = QHBoxLayout()
+        preview = QPushButton("Pré-visualizar comando")
+        preview.clicked.connect(self.preview)
+        self.go = primary("Iniciar varrimento")
+        self.go.clicked.connect(self.start)
+        close = QPushButton("Fechar")
+        close.clicked.connect(self.accept)
+        row.addWidget(preview)
+        row.addWidget(self.go)
+        row.addStretch(1)
+        row.addWidget(close)
+        lay.addLayout(row)
+        self.timer = QTimer(self)
+        self.timer.setInterval(600)
+        self.timer.timeout.connect(self._poll)
+
+    def _ips(self) -> list[str]:
+        return lines_of(self.ips)
+
+    def preview(self) -> None:
+        ips = self._ips()
+        if not ips:
+            self.output.setPlainText("Indique pelo menos um IP.")
+            return
+        caps = port_scan_capabilities()
+        result = preview_command(self.fields.values(), ips, caps["elevated"])
+        text = result["command_text"]
+        if result["warnings"]:
+            text += "\n\nAvisos:\n" + "\n".join("- " + w for w in result["warnings"])
+        self.output.setPlainText(text)
+
+    def start(self) -> None:
+        ips = self._ips()
+        if not ips:
+            return self.output.setPlainText("Indique pelo menos um IP.")
+        if not self.authorized.isChecked():
+            return self.output.setPlainText("Confirme a autorização antes de iniciar.")
+        self.go.setEnabled(False)
+        self.output.setPlainText("A analisar…")
+        self.job_id = jobs.start_port_scan(ips, self.fields.values(), self.source_scan_id)
+        self.timer.start()
+
+    def _poll(self) -> None:
+        job = next((j for j in jobs.list() if j["id"] == self.job_id), None)
+        if not job or job["status"] == "a correr":
+            if job:
+                self.output.setPlainText("A analisar…\n" + job.get("progress", {}).get("portas", ""))
+            return
+        self.timer.stop()
+        self.go.setEnabled(True)
+        if job["status"] != "concluida":
+            self.output.setPlainText(f"Falhou: {job.get('error', '?')}")
+            return
+        record = storage.load_portscan(job["portscan_id"])
+        result = (record or {}).get("result") or {}
+        rows = []
+        for h in result.get("hosts", []):
+            open_ports = [p for p in h.get("ports", []) if p.get("state") == "open"]
+            if not open_ports:
+                rows.append([h["ip"], h.get("status", "-"), "-", "-", "Nenhuma porta aberta nas testadas."])
+            for p in sorted(open_ports, key=lambda x: x["port"]):
+                rows.append([h["ip"], h.get("status", "-"), f"{p['port']}/{p['protocol']}", p.get("service") or "-",
+                           " ".join(x for x in (p.get("product"), p.get("version")) if x) or "-"])
+        fill(self.table, rows)
+        out = f"Motor: {result.get('engine', '-')}  ·  guardado como {job['portscan_id']}"
+        if result.get("diff"):
+            out += "\n\nMudou desde o último varrimento:\n" + "\n".join("- " + n for n in result["diff"])
+        if result.get("warnings"):
+            out += "\n\nAvisos:\n" + "\n".join("- " + w for w in result["warnings"])
+        self.output.setPlainText(out)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, app: QApplication) -> None:
         super().__init__()
@@ -744,6 +1022,14 @@ class MainWindow(QMainWindow):
         form2.addRow("Máximo de páginas:", self.flow_pages)
         r.addLayout(form2)
         r.addWidget(self.flow_js)
+        self.flow_ports_box = QGroupBox("Análise de IP (varrimento de portas)")
+        self.flow_ports_box.setEnabled(False)
+        pb = QVBoxLayout(self.flow_ports_box)
+        pb.addWidget(hint("Corre depois do resto, sobre os IPs encontrados por http/DNS. É mais intrusivo: manda pacotes ao alvo."))
+        self.flow_ports = PortScanFieldSet()
+        pb.addWidget(scrollable(self.flow_ports))
+        r.addWidget(self.flow_ports_box)
+        self.flow_mods["ports"].toggled.connect(self.flow_ports_box.setEnabled)
         self.flow_note = hint("")
         r.addWidget(self.flow_note)
         save = primary("Guardar fluxo")
@@ -794,6 +1080,8 @@ class MainWindow(QMainWindow):
         self.flow_depth.setValue(int(f.get("crawl_depth", 2)))
         self.flow_pages.setValue(int(f.get("crawl_max_pages", 40)))
         self.flow_js.setChecked(bool(f.get("render_js")))
+        self.flow_ports.set_values(f.get("port_scan") or {})
+        self.flow_ports_box.setEnabled("ports" in f["modules"])
         self.flow_note.setText("Os fluxos de origem não podem ser alterados; ao guardar cria uma cópia com o identificador acima."
                                if builtin else "")
 
@@ -815,9 +1103,11 @@ class MainWindow(QMainWindow):
         if not modules:
             return self.error("Escolha pelo menos um passo.")
         s = storage.load_settings()
+        port_scan = self.flow_ports.values()
+        port_scan.enabled = "ports" in modules
         s["flows"][key] = {"label": self.flow_label.text().strip() or key, "description": "", "modules": modules,
                            "crawl_depth": self.flow_depth.value(), "crawl_max_pages": self.flow_pages.value(),
-                           "render_js": self.flow_js.isChecked()}
+                           "render_js": self.flow_js.isChecked(), "port_scan": asdict(port_scan)}
         storage.save_settings(s)
         self.refresh_flows(key)
         self.info("Fluxo guardado.")
@@ -1079,6 +1369,8 @@ class MainWindow(QMainWindow):
         top.addStretch(1)
         mail = QPushButton("Enviar por e-mail…")
         mail.clicked.connect(self.email_result)
+        ips_btn = QPushButton("Analisar IPs…")
+        ips_btn.clicked.connect(self.analyze_ips)
         view_pdf = QPushButton("Abrir PDF")
         view_pdf.clicked.connect(self.open_pdf)
         save_btn = primary("Guardar relatório  ▾")
@@ -1086,7 +1378,7 @@ class MainWindow(QMainWindow):
         for key, label in FORMATS:
             save_menu.addAction(f"Guardar como {label}…", lambda k=key: self.save_report(k))
         save_btn.setMenu(save_menu)
-        for x in (mail, view_pdf, save_btn):
+        for x in (mail, ips_btn, view_pdf, save_btn):
             top.addWidget(x)
         d.addLayout(top)
         self.res_title = QLabel()
@@ -1125,10 +1417,12 @@ class MainWindow(QMainWindow):
         self.res_tabs = QTabWidget()
         self.res_findings = make_table(["Gravidade", "Área", "O que foi encontrado", "Como corrigir"], stretch=[2, 3])
         self.res_tech = make_table(["Categoria", "Tecnologia", "Versão", "Confiança", "Evidência"])
+        self.res_ports = make_table(["IP", "Estado", "Porta", "Serviço", "Produto/versão"])
         self.res_report = QTextBrowser()
         self.res_report.setOpenExternalLinks(True)
         self.res_tabs.addTab(self.res_findings, "Achados")
         self.res_tabs.addTab(self.res_tech, "Tecnologias")
+        self.res_tabs.addTab(self.res_ports, "Portas")
         self.res_tabs.addTab(self.res_report, "Relatório completo")
         tabs_card, tl = card()
         tl.setContentsMargins(16, 8, 16, 12)
@@ -1188,6 +1482,29 @@ class MainWindow(QMainWindow):
         fill(self.res_findings, [[SEV[f["severity"]], f["area"], f["text"], f.get("fix", "")] for f in s.get("findings", [])])
         fill(self.res_tech, [[x["category"], x["name"], x["version"] or "-", f"{x['confidence']}%", "; ".join(x["evidence"])]
                              for x in (t.get("tech") or {}).get("technologies", [])])
+        ports_rows = []
+        for h in (t.get("ports") or {}).get("hosts", []):
+            open_ports = [p for p in h.get("ports", []) if p.get("state") == "open"]
+            if not open_ports:
+                ports_rows.append([h["ip"], h.get("status", "-"), "-", "-", "Nenhuma porta aberta nas testadas."])
+            for p in sorted(open_ports, key=lambda x: x["port"]):
+                mark = "⚠ " if p["port"] in RISKY_PORTS else ""
+                ports_rows.append([h["ip"], h.get("status", "-"), f"{mark}{p['port']}/{p['protocol']}", p.get("service") or "-",
+                                  " ".join(x for x in (p.get("product"), p.get("version")) if x) or "-"])
+        fill(self.res_ports, ports_rows)
+
+    def analyze_ips(self) -> None:
+        if not self.current_result:
+            return
+        ips: list[str] = []
+        notes: list[str] = []
+        for t in self.current_result.get("targets", []):
+            found, found_notes = _collect_target_ips(t.get("http"), t.get("dns"), t.get("tech"), PortScanOptions())
+            ips += [ip for ip in found if ip not in ips]
+            notes += [n for n in found_notes if n not in notes]
+        dlg = PortScanDialog(self, ips, notes, self.current_result.get("scan_id"))
+        dlg.exec()
+        self.show_result(storage.load_result(self.current_result["scan_id"]) or self.current_result)
 
     def _render(self, fmt: str, path: Path) -> None:
         s = storage.load_settings()

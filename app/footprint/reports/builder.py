@@ -18,7 +18,7 @@ SEV_LABEL = {"alta": "Alta", "media": "Média", "baixa": "Baixa"}
 SEV_COLOR = {"alta": "#b42318", "media": "#b54708", "baixa": "#3b6b3b"}
 # Secção do relatório -> chave dos dados em bruto (para o JSON filtrado).
 SECTION_DATA = {"http": "http", "seguranca": "http", "tech": "tech", "source": "source",
-                "urls": "urls", "crawler": "crawler", "dns": "dns", "active": "active"}
+                "urls": "urls", "crawler": "crawler", "dns": "dns", "active": "active", "ports": "ports"}
 
 Block = dict[str, Any]
 
@@ -78,6 +78,11 @@ def _target_blocks(t: dict[str, Any], sections: list[str], min_sev: str) -> list
     tech = t.get("tech") or {}
     if "tech" in sections and tech:
         b.append(H("Tecnologias detetadas"))
+        if tech.get("stack"):
+            b.append(T(["Componente", "Identificado"],
+                       [[role, ", ".join(f"{x['name']}{' ' + x['version'] if x['version'] else ''} ({x['confidence']}%)"
+                                         for x in items) or "não identificado"]
+                        for role, items in tech["stack"].items()]))
         if tech.get("technologies"):
             b.append(T(["Categoria", "Tecnologia", "Versão", "Confiança", "Evidência"],
                        [[x["category"], x["name"], x["version"] or "-", f"{x['confidence']}%", _c("; ".join(x["evidence"]), 120)]
@@ -178,6 +183,36 @@ def _target_blocks(t: dict[str, Any], sections: list[str], min_sev: str) -> list
                 b.append(L(dns_r["ct_subdomains"][:80]))
             elif dns_r.get("ct_error"):
                 b.append(P("Certificate Transparency: " + dns_r["ct_error"]))
+
+    ports = t.get("ports") or {}
+    if "ports" in sections and ports:
+        b.append(H("Varrimento de portas (análise de IP)"))
+        opts = ports.get("options") or {}
+        b.append(P(f"Motor: {ports.get('engine', '-')} · modo: {opts.get('mode', '-')} · "
+                   f"alvos: {', '.join(ports.get('targets', []))}."))
+        rows = []
+        for h in ports.get("hosts", []):
+            open_ports = [p for p in h.get("ports", []) if p.get("state") == "open"]
+            if not open_ports:
+                rows.append([h["ip"], h.get("status", "-"), "-", "-", "-", "Nenhuma porta aberta nas testadas."])
+                continue
+            for p in sorted(open_ports, key=lambda x: x["port"]):
+                extra = " ".join(x for x in (p.get("product"), p.get("version")) if x)
+                rows.append([h["ip"], h.get("status", "-"), f"{p['port']}/{p['protocol']}",
+                           p.get("service") or "-", extra or "-",
+                           "; ".join(s["id"] for s in p.get("scripts", [])) or "-"])
+        if rows:
+            b.append(T(["IP", "Estado", "Porta", "Serviço", "Produto/versão", "Scripts"], rows))
+        for h in ports.get("hosts", []):
+            for g in h.get("os_guesses", []):
+                b.append(P(f"SO provável em {h['ip']}: {g['name']} ({g['accuracy']}%)."))
+        if ports.get("diff"):
+            b.append(P("Alterações desde o último varrimento a estes mesmos IPs:"))
+            b.append(L(ports["diff"]))
+        if ports.get("warnings"):
+            b.append(L(ports["warnings"]))
+        if ports.get("commands"):
+            b.append(P("Comando(s) usado(s): " + " ; ".join(" ".join(map(str, cmd)) for cmd in ports["commands"])))
 
     act = t.get("active") or {}
     if "active" in sections and act:
