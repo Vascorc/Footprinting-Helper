@@ -75,17 +75,24 @@ class InstallerTests(unittest.TestCase):
         calls = []
 
         def fake_nmap_installed():
-            return len(calls) >= 2   # só fica "instalado" depois dos dois pacotes (Npcap + Nmap)
+            return len(calls) >= 1   # só fica "instalado" depois do pacote (não há "Npcap" no winget)
 
         with mock.patch.object(core, "_nmap_installed", side_effect=fake_nmap_installed), \
              mock.patch.object(core, "IS_WIN", True), mock.patch.object(core, "IS_MAC", False), \
              mock.patch.object(core.shutil, "which", side_effect=lambda b: "/usr/bin/winget" if b == "winget" else None):
-            runner = FakeRunner([(0, []), (0, [])], record=calls)
+            runner = FakeRunner([(0, [])], record=calls)
             msg = core.install_nmap(runner, lambda l: None)
         self.assertIsNone(msg)
-        self.assertEqual(len(calls), 2)
-        self.assertIn("Insecure.Npcap", calls[0])
-        self.assertIn("Insecure.Nmap", calls[1])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("Insecure.Nmap", calls[0])
+        self.assertNotIn("Insecure.Npcap", calls[0])  # esse pacote não existe no winget
+
+    def test_install_nmap_windows_winget_fails_reports_error(self):
+        with mock.patch.object(core, "_nmap_installed", return_value=False), \
+             mock.patch.object(core, "IS_WIN", True), mock.patch.object(core, "IS_MAC", False), \
+             mock.patch.object(core.shutil, "which", side_effect=lambda b: "/usr/bin/winget" if b == "winget" else None):
+            msg = core.install_nmap(FakeRunner([(1, ["erro"])]), lambda l: None)
+        self.assertIn("nmap.org", msg)
 
     def test_install_nmap_macos_without_brew(self):
         with mock.patch.object(core, "_nmap_installed", return_value=False), \
@@ -166,6 +173,42 @@ class InstallerTests(unittest.TestCase):
             with mock.patch.multiple(core, APP=app, VENV=app / ".venv", IS_WIN=False, IS_MAC=False),                     mock.patch("pathlib.Path.home", return_value=Path(tmp) / "home"):
                 core.uninstall(remove_data=False)
             self.assertTrue((app / "data" / "settings.json").exists())
+
+    def test_uninstall_retries_and_kills_processes_when_venv_is_locked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._fake_install(Path(tmp))
+            attempts = {"n": 0}
+
+            def flaky_rmtree(path):
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise OSError("[WinError 5] Acesso negado")
+                import shutil as real_shutil
+                real_shutil.rmtree(path)
+
+            with mock.patch.multiple(core, APP=app, VENV=app / ".venv", IS_WIN=False, IS_MAC=False), \
+                 mock.patch("pathlib.Path.home", return_value=Path(tmp) / "home"), \
+                 mock.patch.object(core, "_rmtree", side_effect=flaky_rmtree), \
+                 mock.patch.object(core, "_running_pids_under", return_value=[4242]) as pids_mock, \
+                 mock.patch.object(core, "_kill_pids") as kill_mock, \
+                 mock.patch.object(core.time, "sleep"):
+                removed, warnings = core.uninstall()
+            self.assertEqual(warnings, [])
+            self.assertFalse((app / ".venv").exists())
+            self.assertGreaterEqual(pids_mock.call_count, 1)
+            kill_mock.assert_called_with([4242], mock.ANY)
+
+    def test_uninstall_gives_up_after_retries_with_actionable_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._fake_install(Path(tmp))
+            with mock.patch.multiple(core, APP=app, VENV=app / ".venv", IS_WIN=False, IS_MAC=False), \
+                 mock.patch("pathlib.Path.home", return_value=Path(tmp) / "home"), \
+                 mock.patch.object(core, "_rmtree", side_effect=OSError("[WinError 5] Acesso negado")), \
+                 mock.patch.object(core, "_running_pids_under", return_value=[]), \
+                 mock.patch.object(core.time, "sleep"):
+                removed, warnings = core.uninstall()
+            self.assertTrue(any("bandeja do sistema" in w for w in warnings))
+            self.assertTrue((app / ".venv").exists())
 
     def test_python_version_is_supported(self):
         self.assertGreaterEqual(sys.version_info[:2], (3, 10))

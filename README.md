@@ -29,9 +29,11 @@ crawler renderizar JavaScript, `--no-nmap` não tenta instalar o nmap (usado pel
 análise usa um scanner TCP interno, mais limitado), `--no-tests` salta os testes finais, `--cli` força o modo
 texto, `--auto` instala sem esperar pelo botão.
 
-O instalador tenta instalar o nmap automaticamente (winget no Windows, Homebrew no macOS, o gestor de pacotes
-da distribuição em Linux); se não conseguir, diz o comando a correr à mão e a aplicação continua a funcionar
-sem ele. Nunca é um erro fatal da instalação.
+O instalador tenta instalar o nmap automaticamente (winget no Windows — já traz o Npcap embutido; Homebrew no
+macOS; o gestor de pacotes da distribuição em Linux); se não conseguir, diz o comando a correr à mão e a
+aplicação continua a funcionar sem ele. Nunca é um erro fatal da instalação. Se, mesmo com o nmap instalado,
+as opções de SYN/deteção de SO/MAC-IP falsificados não funcionarem no Windows, instale o Npcap à parte em
+https://npcap.com/#download (não existe como pacote no winget).
 
 O instalador cria `app/.venv`, instala as dependências, regista a aplicação e verifica que tudo
 importa e que os testes passam. Voltar a corrê-lo repara uma instalação estragada.

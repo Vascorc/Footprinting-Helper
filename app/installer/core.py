@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -252,19 +253,23 @@ def install_nmap(runner: Runner, log: Callable[[str], None]) -> str | None:
         log("nmap já está instalado.")
         return None
     if IS_WIN:
+        # Não existe pacote "Npcap" no winget (verificado: só "Insecure.Nmap" existe); o instalador oficial do
+        # nmap já traz o Npcap embutido e instala-o em modo silencioso, por isso basta este pacote.
         if not shutil.which("winget"):
             return ("O nmap não foi instalado automaticamente (sem o winget nesta máquina). Instale-o de "
-                    "https://nmap.org/download.html para poder usar o varrimento de portas (funciona sem ele, "
-                    "com um scanner interno mais limitado).")
-        log("A instalar o Npcap e o nmap com o winget…")
-        for pkg in ("Insecure.Npcap", "Insecure.Nmap"):
-            code, tail = runner.run(["winget", "install", "--id", pkg, "-e", "--silent", "--accept-package-agreements",
-                                     "--accept-source-agreements"], log)
-            if code != 0 and not _nmap_installed():
-                return (f"Não foi possível instalar {pkg} com o winget (veja os detalhes). Instale o nmap de "
-                        "https://nmap.org/download.html para usar o varrimento de portas.")
-        return None if _nmap_installed() else ("O winget terminou sem erro mas o nmap não ficou acessível. Pode ser "
-                                               "preciso reiniciar a sessão, ou instalá-lo de https://nmap.org/download.html.")
+                    "https://nmap.org/download.html (inclui o Npcap) para poder usar o varrimento de portas "
+                    "(funciona sem ele, com um scanner interno mais limitado).")
+        log("A instalar o nmap com o winget (inclui o Npcap)…")
+        code, tail = runner.run(["winget", "install", "--id", "Insecure.Nmap", "-e", "--silent",
+                                 "--accept-package-agreements", "--accept-source-agreements"], log)
+        if _nmap_installed():
+            return None
+        if code != 0:
+            return ("Não foi possível instalar o nmap com o winget (veja os detalhes). Instale-o de "
+                    "https://nmap.org/download.html para usar o varrimento de portas.")
+        return ("O winget terminou sem erro mas o nmap não ficou acessível. Pode ser preciso reiniciar a sessão, "
+                "ou instalá-lo de https://nmap.org/download.html. Se o varrimento de portas não conseguir usar "
+                "SYN/deteção de SO/MAC-IP falsificados, instale também o Npcap em https://npcap.com/#download.")
     if IS_MAC:
         if not shutil.which("brew"):
             return ("O nmap não foi instalado automaticamente (sem o Homebrew nesta máquina). Instale-o com "
@@ -473,6 +478,37 @@ def data_paths() -> list[Path]:
     return paths
 
 
+def _running_pids_under(root: Path) -> list[int]:
+    """PIDs cujo executável está dentro de `root` — normalmente o próprio Footprinting Helper (ou um terminal
+    com o ambiente isolado ativo) ainda aberto, a causa mais comum de "Acesso negado" ao desinstalar."""
+    if not IS_WIN:
+        return []
+    try:
+        q = lambda s: "'" + s.replace("'", "''") + "'"
+        script = ("Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and "
+                  f"$_.ExecutablePath.ToLower().StartsWith({q(str(root).lower())}) }} | "
+                  "Select-Object -ExpandProperty ProcessId")
+        out = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                             "-EncodedCommand", powershell_encoded(script)], capture_output=True, text=True,
+                             creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL, timeout=15)
+        return [int(line) for line in out.stdout.split() if line.strip().isdigit()]
+    except Exception:
+        return []
+
+
+def _kill_pids(pids: list[int], log: Callable[[str], None]) -> None:
+    for pid in pids:
+        try:
+            if IS_WIN:
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, text=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL, timeout=10)
+            else:
+                os.kill(pid, 9)
+            log(f"Fechado o processo {pid} (ainda tinha ficheiros do ambiente isolado abertos).")
+        except Exception as exc:
+            log(f"Não consegui fechar o processo {pid}: {exc}")
+
+
 def uninstall(remove_data: bool = True, log: Callable[[str], None] = lambda _l: None) -> tuple[list[str], list[str]]:
     """Remove o ambiente isolado, os atalhos e, por omissão, todos os dados do utilizador.
 
@@ -482,18 +518,30 @@ def uninstall(remove_data: bool = True, log: Callable[[str], None] = lambda _l: 
     removed: list[str] = []
     warnings: list[str] = []
 
-    def drop(path: Path) -> None:
-        try:
-            if path.is_dir() and not path.is_symlink():
-                _rmtree(path)
-            elif path.exists() or path.is_symlink():
-                path.unlink()
-            else:
+    def drop(path: Path, kill_root: Path | None = None) -> None:
+        for attempt in range(3):
+            try:
+                if path.is_dir() and not path.is_symlink():
+                    _rmtree(path)
+                elif path.exists() or path.is_symlink():
+                    path.unlink()
+                else:
+                    return
+                removed.append(str(path))
+                log(f"Removido: {path}")
                 return
-            removed.append(str(path))
-            log(f"Removido: {path}")
-        except OSError as exc:
-            warnings.append(f"Não consegui remover {path}: {exc}. Feche o Footprinting Helper e tente outra vez.")
+            except OSError as exc:
+                if attempt < 2 and kill_root is not None:
+                    pids = _running_pids_under(kill_root)
+                    if pids:
+                        log(f"{path} está em uso; a fechar {len(pids)} processo(s) do Footprinting Helper…")
+                        _kill_pids(pids, log)
+                        time.sleep(1.0)
+                        continue
+                warnings.append(f"Não consegui remover {path}: {exc}. Feche o Footprinting Helper — verifique "
+                                "também o ícone na bandeja do sistema, junto ao relógio, pois a aplicação pode "
+                                "continuar lá a correr mesmo depois de fechar a janela — e tente desinstalar outra vez.")
+                return
 
     # atalhos (só os que apontam para esta instalação)
     try:
@@ -521,7 +569,7 @@ def uninstall(remove_data: bool = True, log: Callable[[str], None] = lambda _l: 
     except Exception as exc:
         warnings.append(f"Não consegui remover os atalhos: {exc}")
 
-    drop(VENV)
+    drop(VENV, kill_root=VENV)
     for egg in APP.glob("*.egg-info"):
         drop(egg)
     if remove_data:
