@@ -360,7 +360,7 @@ def ports_parser() -> argparse.ArgumentParser:
         prog="footprint ports", formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Análise de IP: varrimento de portas (nmap, com um scanner interno como alternativa).\n" + PORTS_NOTICE,
         epilog="""exemplos:
-  footprint ports 192.0.2.10                     portas de serviços conhecidos, modo furtivo (por omissão)
+  footprint ports 192.0.2.10                     portas de serviços conhecidos, modo conservador (por omissão)
   footprint ports 192.0.2.10 --mode rajada        nmap básico e rápido (top 1000 portas)
   footprint ports 192.0.2.10 --preset todas -y    todas as portas, autorização já confirmada
   footprint ports --from-result 20260101-120000   usa os IPs encontrados nessa análise guardada
@@ -369,9 +369,10 @@ presets de portas: """ + ", ".join(PORT_PRESETS))
     p.add_argument("ips", nargs="*", help="IPs ou nomes a analisar")
     p.add_argument("--from-result", metavar="ID", help="usa os IPs de uma análise guardada (ver 'footprint history')")
     g = p.add_argument_group("portas e modo")
-    g.add_argument("--mode", choices=["furtivo", "rajada"], default="furtivo",
-                   help="furtivo: portas conhecidas com intervalos, para não disparar alarmes (por omissão). "
-                        "rajada: nmap básico, rápido, sem otimizações de deteção.")
+    g.add_argument("--mode", choices=["conservador", "rajada", "furtivo"], default="conservador",
+                   help="conservador: portas conhecidas, sondas espaçadas, para não disparar alarmes (por omissão). "
+                        "rajada: tudo de seguida, rápido, mais probabilidade de soar alarmes. "
+                        "('furtivo' é o nome antigo de 'conservador'.)")
     g.add_argument("--preset", choices=list(PORT_PRESETS), help="conjunto de portas; por omissão depende do --mode")
     g.add_argument("--ports", dest="custom_ports", metavar="LISTA", help="lista própria, ex.: 22,80,8000-8100")
     g.add_argument("--protocol", choices=["tcp", "udp", "ambos"], default="tcp")
@@ -386,8 +387,11 @@ presets de portas: """ + ", ".join(PORT_PRESETS))
     d = p.add_argument_group("deteção")
     d.add_argument("--no-service-version", action="store_true", help="não identificar a versão dos serviços")
     d.add_argument("--os-detection", action="store_true", help="tentar identificar o SO (precisa de admin/root)")
-    d.add_argument("--scripts", choices=["none", "basico", "seguro"], default="none",
-                   help="scripts NSE do nmap: nenhum, um conjunto básico, ou a categoria 'safe' do nmap")
+    d.add_argument("--scripts", choices=["none", "basico", "seguro", "vulners", "vulners-basico"], default="vulners",
+                   help="scripts NSE do nmap: nenhum, um conjunto básico, a categoria 'safe', ou 'vulners' "
+                        "(CVE e exploits públicos conhecidos para as versões detetadas, priorizados com EPSS/KEV/NVD)")
+    d.add_argument("--no-vuln-lookup", action="store_true",
+                   help="não consultar EPSS/CISA KEV/NVD/cvedetails para priorizar os CVE do vulners")
     r = p.add_argument_group("simulação de rede para red/blue team (só com nmap e privilégios de administrador/root)")
     r.add_argument("--source-port", type=int, metavar="PORTA")
     r.add_argument("--spoof-mac", metavar="original|random|MAC", default="none")
@@ -428,6 +432,8 @@ def cmd_ports(argv: list[str]) -> int:
         parser.print_help()
         return 2
 
+    if a.mode == "conservador":
+        a.mode = "furtivo"   # identificador interno
     preset = a.preset or ("top1000" if a.mode == "rajada" else "conhecidas")
     if a.custom_ports:
         preset = "personalizado"
@@ -436,7 +442,7 @@ def cmd_ports(argv: list[str]) -> int:
         scan_type=a.scan_type, timing_override=a.timing or "", scan_delay_ms=a.scan_delay or 0,
         max_rate=a.max_rate or 0, host_timeout=a.host_timeout or 0, randomize_hosts=not a.no_randomize_hosts,
         randomize_ports=not a.sequential_ports, service_version=not a.no_service_version,
-        os_detection=a.os_detection, scripts=a.scripts, source_port=a.source_port or 0, spoof_mac=a.spoof_mac,
+        os_detection=a.os_detection, scripts=a.scripts, vuln_lookup=not a.no_vuln_lookup, source_port=a.source_port or 0, spoof_mac=a.spoof_mac,
         decoys=a.decoys, fragment_packets=a.fragment, mtu=a.mtu or 0, spoof_ip=a.spoof_ip or "",
         interface=a.interface or "", exclude_ips=a.exclude, max_targets=a.max_targets)
 
@@ -485,6 +491,25 @@ def cmd_ports(argv: list[str]) -> int:
                    "media" if risky else "baixa", color))
         for g in h.get("os_guesses", []):
             print(f"  SO provável: {g['name']} ({g['accuracy']}%)")
+    vr = result.get("vulns") or {}
+    if vr.get("vulns") or vr.get("exploit_services"):
+        print(f"\nVulnerabilidades (CVE) por prioridade — {len(vr.get('vulns', []))} candidatas:")
+        for v in vr.get("vulns", [])[:25]:
+            epss = f"EPSS {v['epss']['epss']:.1%}" if v.get("epss") else "EPSS -"
+            cvss = "-" if v.get("cvss") is None else f"{v['cvss']:g}"
+            flags = " ".join(x for x in ("KEV" if v.get("kev") else "", "EXPLOIT" if v.get("exploit_public") else "") if x)
+            print(c(f"  {v['priority_label'].split(' ')[0]}  {v['cve']:<16} CVSS {cvss:<4} {epss:<10} {v['ease']:<9} "
+                    f"{flags}  {', '.join(v['affected'][:2])}", v["severity"], color))
+            print(c(f"        {v['links']['nvd']}  ·  {v['links']['cvedetails']}", "dim", color))
+            for u in (v.get("patch_refs") or [])[:2]:
+                print(c(f"        correção: {u}", "dim", color))
+            for u in (v.get("exploit_refs") or [])[:2]:
+                print(c(f"        exploit/PoC: {u}", "dim", color))
+        for svc in vr.get("exploit_services", []):
+            print(c(f"  {svc['ip']}:{svc['port']} {svc['product']}: {svc['exploits_total']} exploits públicos, ex.: "
+                    f"{svc['exploits'][0]['url']}", "alta", color))
+        if vr.get("note"):
+            print(c("  " + vr["note"], "dim", color))
     if result.get("diff"):
         print("\nDesde o último varrimento a estes mesmos IPs:")
         for n in result["diff"]:
@@ -494,6 +519,8 @@ def cmd_ports(argv: list[str]) -> int:
         for w in result["warnings"]:
             print(c("  - " + w, "media", color))
     print(f"\nGuardado como {record['id']} (histórico próprio de varrimentos de portas).")
+    for f in result.get("output_files", []):
+        print(c(f"Output: {f}", "dim", color))
     return 0
 
 

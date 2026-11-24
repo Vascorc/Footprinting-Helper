@@ -36,7 +36,8 @@ MODULES: dict[str, str] = {
 @dataclass
 class PortScanOptions:
     enabled: bool = False
-    mode: str = "furtivo"            # "furtivo" (intervalos, discreto) | "rajada" (nmap básico, rápido)
+    mode: str = "furtivo"            # "furtivo" = modo CONSERVADOR na interface (espaçado) | "rajada" (rápido)
+                                     # (o identificador interno fica "furtivo" para os fluxos guardados continuarem a funcionar)
     preset: str = "conhecidas"       # chave de engine.port_scan.PORT_PRESETS
     custom_ports: str = ""           # usado quando preset == "personalizado" (ex.: "22,80,8000-8100")
     protocol: str = "tcp"            # "tcp" | "udp" | "ambos"
@@ -49,7 +50,9 @@ class PortScanOptions:
     randomize_ports: bool = True
     service_version: bool = True
     os_detection: bool = False
-    scripts: str = "none"           # "none" | "basico" | "seguro"
+    scripts: str = "vulners"        # "none" | "basico" | "seguro" | "vulners" | "vulners-basico" (vulners por omissão:
+                                     # versões dos serviços + CVE/exploits/correções conhecidos, sem atacar o alvo)
+    vuln_lookup: bool = True         # com o vulners: enriquecer os CVE com EPSS, CISA KEV, NVD (e cvedetails)
     source_port: int = 0
     spoof_mac: str = "none"         # "none" | "random" | um MAC/prefixo de fabricante
     decoys: list[str] = field(default_factory=list)      # IPs, "RND:N" ou "ME" (nmap -D)
@@ -66,6 +69,8 @@ class PortScanOptions:
         data = data or {}
         allowed = {f for f in cls.__dataclass_fields__}
         clean: dict[str, Any] = {k: v for k, v in data.items() if k in allowed}
+        if clean.get("mode") == "conservador":   # nome mostrado ao utilizador -> identificador interno
+            clean["mode"] = "furtivo"
         for key in ("decoys", "exclude_ips", "extra_ips"):
             if key in clean and not isinstance(clean[key], list):
                 clean[key] = [str(clean[key])] if clean[key] else []
@@ -78,10 +83,12 @@ class PortScanOptions:
 PRESETS: dict[str, dict[str, Any]] = {
     "completo": {
         "label": "Completo (recomendado)",
-        "description": "Executa todos os módulos. Footprinting defensivo completo.",
+        "description": "Executa todos os módulos. Footprinting defensivo completo, incluindo a análise de portas "
+                       "(modo conservador, espaçada) a todos os IPs identificados, com versões e CVE dos serviços.",
         "modules": list(MODULES.keys()),
         "crawl_depth": 2,
         "crawl_max_pages": 40,
+        "port_scan": {"enabled": True, "mode": "furtivo", "preset": "conhecidas", "scripts": "vulners"},
     },
     "rapido": {
         "label": "Rápido",
@@ -105,12 +112,13 @@ PRESETS: dict[str, dict[str, Any]] = {
         "crawl_max_pages": 60,
     },
     "infra-portas": {
-        "label": "Infraestrutura e portas (furtivo)",
-        "description": "DNS, cabeçalhos HTTP e um varrimento discreto às portas de serviços conhecidos nos IPs encontrados.",
+        "label": "Infraestrutura e portas (conservador)",
+        "description": "DNS, cabeçalhos HTTP e um varrimento discreto às portas de serviços conhecidos nos IPs encontrados, "
+                       "com o script vulners (CVE e exploits conhecidos para as versões detetadas).",
         "modules": ["http", "dns", "active", "ports"],
         "crawl_depth": 0,
         "crawl_max_pages": 1,
-        "port_scan": {"enabled": True, "mode": "furtivo", "preset": "conhecidas"},
+        "port_scan": {"enabled": True, "mode": "furtivo", "preset": "conhecidas", "scripts": "vulners"},
     },
     "infra-portas-rajada": {
         "label": "Infraestrutura e portas (rajada)",
@@ -118,7 +126,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "modules": ["http", "dns", "active", "ports"],
         "crawl_depth": 0,
         "crawl_max_pages": 1,
-        "port_scan": {"enabled": True, "mode": "rajada", "preset": "top1000"},
+        "port_scan": {"enabled": True, "mode": "rajada", "preset": "top1000", "scripts": "vulners"},
     },
 }
 
@@ -134,6 +142,7 @@ REPORT_SECTIONS: dict[str, str] = {
     "dns": "Registos DNS e transferência de zona",
     "active": "Verificação ativa de ficheiros do servidor",
     "ports": "Varrimento de portas: serviços e versões expostos nos IPs",
+    "vulns": "Vulnerabilidades (CVE) priorizadas, exploits públicos, correções e plano de remediação",
     "metodologia": "Metodologia e âmbito da análise",
 }
 

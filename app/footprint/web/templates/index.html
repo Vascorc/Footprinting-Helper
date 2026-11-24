@@ -49,6 +49,10 @@ details.adv summary{cursor:pointer;font-weight:600;padding:9px 0;font-size:14px}
 .warnbox{background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:10px 13px;margin:10px 0;font-size:13.5px}
 .ipchk{display:flex;align-items:center;gap:8px;font-weight:400;margin:4px 0}
 code.cmd{display:block;background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:9px 11px;margin:8px 0;font-size:12.5px;white-space:pre-wrap;word-break:break-all;font-family:ui-monospace,Consolas,monospace}
+dialog.notice{border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);max-width:560px;padding:20px 22px}
+dialog.notice a,#t-definicoes a,.tw td a{color:var(--accent)}
+dialog.notice::backdrop{background:rgba(0,0,0,.45)}dialog.notice h2{font-size:17px;margin:0 0 8px}
+ol.steps-list{margin:6px 0 10px 20px;padding:0;font-size:14px}ol.steps-list li{margin:3px 0}
 </style>
 </head>
 <body>
@@ -195,9 +199,29 @@ code.cmd{display:block;background:var(--bg);border:1px solid var(--line);border-
     <label for="st-from">Remetente</label><input type="email" id="st-from" placeholder="footprint@exemplo.pt">
     <div class="acts"><button class="b" id="st-save">Guardar</button><button class="s" id="st-test">Enviar e-mail de teste</button><span class="msg" id="st-msg"></span></div>
   </div>
+  <div class="card">
+    <h2>Outputs dos comandos</h2>
+    <p class="hint">O output de cada comando/ferramenta (nmap, DNS, vulners…) fica guardado em texto, um ficheiro por comando, numa pasta por fase, dentro de <code>command-output</code> nesta pasta. Vazio = pasta de dados da aplicação.</p>
+    <label for="st-outdir">Pasta-base</label><input type="text" id="st-outdir" placeholder="ex.: C:\Users\nome\Documents\footprint">
+    <p class="hint" id="st-outnow"></p>
+    <div class="acts"><button class="b" id="st-osave">Guardar</button><span class="msg" id="st-omsg"></span></div>
+  </div>
+  <div class="card">
+    <h2>Vulnerabilidades: token do cvedetails.com</h2>
+    <p class="hint">Com o token, a análise de IP junta aos CVE os indicadores de exploração do cvedetails.com. Sem ele continua a usar EPSS, CISA KEV e NVD, e o relatório leva só a ligação para cada CVE.</p>
+    <p><a id="cvd-site" target="_blank" rel="noopener noreferrer"></a> · <a id="cvd-docs" target="_blank" rel="noopener noreferrer">documentação da API</a></p>
+    <ol class="steps-list" id="cvd-steps"></ol>
+    <div class="row"><div><label for="st-cvd">Token do cvedetails.com</label><input type="password" id="st-cvd" autocomplete="off" placeholder="cole aqui o token"></div>
+    <div><label for="st-nvd">Chave da API da NVD (opcional)</label><input type="password" id="st-nvd" autocomplete="off" placeholder="nvd.nist.gov/developers/request-an-api-key"></div></div>
+    <p class="hint" id="cvd-env"></p>
+    <div class="acts"><button class="b" id="st-vsave">Guardar</button><span class="msg" id="st-vmsg"></span></div>
+  </div>
 </section>
 </main>
 
+<dialog class="notice" id="notice"><h2 id="nt-title"></h2><div id="nt-body"></div>
+  <label class="chk"><input type="checkbox" id="nt-dont"><span>Não mostrar novamente</span></label>
+  <div class="acts" id="nt-acts"></div></dialog>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -282,9 +306,10 @@ function psFieldsHtml(p) {
   const timingOpts = Object.entries(PS_META.timing_labels).map(([k, v]) => `<option value="${esc(k)}">${esc(k)} — ${esc(v)}</option>`).join("");
   return `
   <div class="row"><div><label for="${p}-mode">Modo</label><select id="${p}-mode">
-    <option value="furtivo">Furtivo (portas conhecidas, com intervalos — não disparar alarmes)</option>
-    <option value="rajada">Rajada (nmap básico, rápido)</option></select></div>
+    <option value="furtivo">Conservador (recomendado: sondas espaçadas, uma de cada vez — não disparar alarmes)</option>
+    <option value="rajada">Rajada (tudo de seguida, rápido — mais probabilidade de soar alarmes)</option></select></div>
   <div><label for="${p}-preset">Portas</label><select id="${p}-preset">${presetOpts}</select></div></div>
+  <div class="warnbox" id="${p}-rajadawarn" hidden style="border-color:var(--alta);color:var(--alta)">⚠ ${esc(PS_META.rajada_warning || "")}</div>
   <div id="${p}-customwrap" hidden><label for="${p}-custom">Lista personalizada</label><input type="text" id="${p}-custom" placeholder="22,80,8000-8100"></div>
   <div class="row">
     <div><label for="${p}-protocol">Protocolo</label><select id="${p}-protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="ambos">Ambos</option></select></div>
@@ -293,7 +318,7 @@ function psFieldsHtml(p) {
       <option value="syn">SYN (precisa de administrador/root)</option><option value="udp">UDP</option>
       <option value="ping">Só descobrir se responde (ping)</option></select></div>
     <div><label for="${p}-scripts">Scripts (NSE)</label><select id="${p}-scripts">
-      <option value="none">Nenhum</option><option value="basico">Básico</option><option value="seguro">Seguro ('safe' do nmap)</option></select></div>
+      <option value="none">Nenhum</option><option value="basico">Básico</option><option value="seguro">Seguro ('safe' do nmap)</option><option value="vulners">Vulnerabilidades (vulners: CVE e exploits)</option><option value="vulners-basico">Vulnerabilidades + básico</option></select></div>
   </div>
   <div class="row">
     <div><label class="chk"><input type="checkbox" id="${p}-sv"><span>Identificar versão dos serviços</span></label></div>
@@ -331,8 +356,8 @@ function psFieldsHtml(p) {
     </div>
   </details>`;
 }
-function psUpdateToggles(p) { $(p + "-customwrap").hidden = $(p + "-preset").value !== "personalizado"; $(p + "-macwrap").hidden = $(p + "-mac").value !== "custom"; }
-function psWire(p) { $(p + "-preset").onchange = () => psUpdateToggles(p); $(p + "-mac").onchange = () => psUpdateToggles(p); }
+function psUpdateToggles(p) { $(p + "-rajadawarn").hidden = $(p + "-mode").value !== "rajada"; $(p + "-customwrap").hidden = $(p + "-preset").value !== "personalizado"; $(p + "-macwrap").hidden = $(p + "-mac").value !== "custom"; }
+function psWire(p) { $(p + "-mode").addEventListener("change", () => psUpdateToggles(p)); $(p + "-preset").onchange = () => psUpdateToggles(p); $(p + "-mac").onchange = () => psUpdateToggles(p); }
 function psRead(p) {
   const mac = $(p + "-mac").value;
   return {mode: $(p + "-mode").value, preset: $(p + "-preset").value, custom_ports: $(p + "-custom").value,
@@ -459,9 +484,33 @@ function portsResultHtml(result) {
       : '<div class="empty">Nenhuma porta aberta nas testadas.</div>';
     for (const g of host.os_guesses || []) h += `<p class="hint">SO provável: ${esc(g.name)} (${esc(g.accuracy)}%)</p>`;
   }
+  h += vulnsHtml(result.vulns);
   if (result.diff && result.diff.length) h += '<h3 style="margin:14px 0 4px">Mudou desde o último varrimento</h3><ul>' + result.diff.map(n => `<li>${esc(n)}</li>`).join("") + "</ul>";
   if (result.warnings && result.warnings.length) h += '<div class="warnbox">' + result.warnings.map(esc).join("<br>") + "</div>";
+  if ((result.output_files || []).length) h += '<p class="hint">Outputs guardados:</p><code class="cmd">' + result.output_files.map(esc).join("\n") + "</code>";
   if (result.commands) h += '<code class="cmd">' + result.commands.map(cmd => esc(cmd.join(" "))).join("\n") + "</code>";
+  return h;
+}
+function safeUrl(u) { return /^https?:\/\//.test(u || "") ? u : "#"; }
+function vlink(t, u) { return `<a href="${esc(safeUrl(u))}" target="_blank" rel="noopener noreferrer">${esc(t)}</a>`; }
+function vulnsHtml(vr) {
+  if (!vr || !(vr.vulns || []).length && !(vr.exploit_services || []).length) return "";
+  const P = {alta: "alta", media: "media", baixa: "baixa"};
+  let h = `<h3 style="margin:14px 0 4px">Vulnerabilidades (CVE) por prioridade</h3>
+    <p class="hint">Ordenadas do mais fácil/provável de explorar para o menos (CISA KEV, exploit público, EPSS, CVSS e facilidade). ${esc(vr.note || "")}</p>`;
+  h += '<div class="tw"><table><tr><th>Prioridade</th><th>CVE</th><th>Onde</th><th>CVSS</th><th>EPSS</th><th>Facilidade</th><th>KEV</th><th>Risco (0-10)</th><th>Exploits / correções</th></tr>' +
+    (vr.vulns || []).slice(0, 60).map(v => `<tr><td class="sev ${P[v.severity]}">${esc(v.priority_label.split(" ")[0])}</td>
+      <td>${vlink(v.cve, v.links.nvd)}<br><span class="hint">${vlink("cvedetails", v.links.cvedetails)} · ${vlink("vulners", v.links.vulners)}</span></td>
+      <td>${esc((v.affected || []).join("; "))}</td><td>${v.cvss == null ? "-" : esc(v.cvss)}</td>
+      <td>${v.epss ? esc((v.epss.epss * 100).toFixed(1) + "%") : "-"}</td><td>${esc(v.ease)}</td><td>${v.kev ? "Sim" : ""}</td><td>${esc(v.risk_score)}</td>
+      <td>${(v.exploit_refs || []).slice(0, 3).map((u, i) => vlink("exploit " + (i + 1), u)).join(" · ")}${(v.exploit_refs || []).length ? "<br>" : ""}
+          ${(v.patch_refs || []).slice(0, 3).map((u, i) => vlink("correção " + (i + 1), u)).join(" · ")}${(v.patch_refs || []).length ? "<br>" : ""}
+          <span class="hint">${esc(v.mitigation)}</span></td></tr>`).join("") + "</table></div>";
+  for (const s of vr.exploit_services || [])
+    h += `<p><b>${esc(s.ip)}:${esc(s.port)} ${esc(s.product || s.service || "")}</b> — ${esc(s.exploits_total)} exploits públicos conhecidos: ` +
+      s.exploits.slice(0, 10).map(e => vlink(`${e.source} ${e.id}`, e.url)).join(" · ") + "</p>";
+  if ((vr.warnings || []).length) h += '<div class="warnbox">' + vr.warnings.map(esc).join("<br>") + "</div>";
+  if (vr.sources) h += '<p class="hint">Fontes: ' + Object.entries(vr.sources).map(([k, v]) => esc(k + ": " + v)).join("; ") + "</p>";
   return h;
 }
 async function openPortscan(id) {
@@ -544,12 +593,20 @@ async function openResult(id) {
       ${(t.tech?.technologies || []).length ? "<p>" + t.tech.technologies.map(x => `<span class="pill">${esc(x.name)}${x.version ? " " + esc(x.version) : ""}</span>`).join("") + "</p>" : ""}
       ${t.ports ? "<p><b>Portas:</b> " + (t.ports.hosts || []).flatMap(hh => (hh.ports || []).filter(pp => pp.state === "open").map(pp =>
         `<span class="pill">${esc(hh.ip)}:${pp.port}/${esc(pp.protocol)} ${esc(pp.service || "")}</span>`)).join("") + "</p>" : ""}
+      ${t.ports ? vulnsHtml(t.ports.vulns) : ""}
       ${s.findings.length ? '<div class="tw"><table><tr><th>Gravidade</th><th>Área</th><th>O que foi encontrado</th><th>Como corrigir</th></tr>' +
         s.findings.map(f => `<tr><td class="sev ${esc(f.severity)}">${SEV[f.severity]}</td><td>${esc(f.area)}</td><td>${esc(f.text)}</td><td>${esc(f.fix)}</td></tr>`).join("") + "</table></div>" : '<div class="empty">Sem achados.</div>'}</div>`;
   }
   h += `<div class="card"><h2>Relatório completo</h2><p class="hint">Com as secções escolhidas no separador Relatório.</p><iframe sandbox src="${base}html" title="Relatório"></iframe></div>`;
   $("res-detail").innerHTML = h; $("res-detail").hidden = false; $("res-list-card").hidden = true;
   $("back").onclick = () => { $("res-detail").hidden = true; $("res-list-card").hidden = false; loadResults(); };
+  if (r.targets.some(t => (t.ports?.vulns?.vulns || []).length)) {
+    $("res-detail").querySelectorAll('a[href*="/report."]').forEach(a => a.addEventListener("click", async ev => {
+      if (a.dataset.ok) { delete a.dataset.ok; return; }
+      ev.preventDefault();
+      if (await confirmDownload()) { a.dataset.ok = "1"; a.click(); }
+    }));
+  }
   $("mail-now").onclick = async () => {
     const to = prompt("Enviar o relatório para:", META.settings.report.email_to || ""); if (!to) return;
     say("res-msg", "A enviar…", true);
@@ -600,6 +657,54 @@ function renderSettings() {
   const s = META.settings;
   $("st-org").value = s.organization || ""; $("st-host").value = s.smtp.host; $("st-port").value = s.smtp.port; $("st-sec").value = s.smtp.security;
   $("st-user").value = s.smtp.username; $("st-pass").value = s.smtp.password; $("st-from").value = s.smtp.sender;
+  $("st-outdir").value = s.output_dir || "";
+  $("st-outnow").innerHTML = "Os ficheiros vão para: <code>" + esc(META.command_output.dir) + "</code> (fases: " +
+    Object.keys(META.command_output.phases).map(esc).join(", ") + ")";
+  const vh = META.vuln_help, vi = s.vuln_intel || {};
+  $("cvd-site").href = vh.site; $("cvd-site").textContent = "Abrir cvedetails.com (criar conta / iniciar sessão)"; $("cvd-docs").href = vh.docs;
+  $("cvd-steps").innerHTML = vh.steps.map(x => `<li>${esc(x)}</li>`).join("");
+  $("st-cvd").value = vi.cvedetails_token || ""; $("st-nvd").value = vi.nvd_api_key || "";
+  $("cvd-env").textContent = vh.token_env ? "Nota: a variável de ambiente FOOTPRINT_CVEDETAILS_TOKEN está definida e tem prioridade sobre este campo." : "";
+}
+$("st-osave").onclick = async () => {
+  try { await api("/api/settings", "PUT", {output_dir: $("st-outdir").value}); await loadMeta(); say("st-omsg", "Guardado.", true); }
+  catch (e) { say("st-omsg", e.message); }
+};
+$("st-vsave").onclick = async () => {
+  try { await api("/api/settings", "PUT", {vuln_intel: {cvedetails_token: $("st-cvd").value, nvd_api_key: $("st-nvd").value}});
+        await loadMeta(); say("st-vmsg", "Guardado.", true); } catch (e) { say("st-vmsg", e.message); }
+};
+// Aviso com "Não mostrar novamente". buttons: [[texto, valor, principal?]]. Devolve o valor escolhido.
+function notice(key, title, bodyHtml, buttons) {
+  return new Promise(resolve => {
+    const d = $("notice"); $("nt-title").textContent = title; $("nt-body").innerHTML = bodyHtml; $("nt-dont").checked = false;
+    $("nt-acts").innerHTML = buttons.map(([t, v, main], i) => `<button class="${main ? "b" : "s"}" data-i="${i}">${esc(t)}</button>`).join("");
+    const done = async value => {
+      d.close();
+      if ($("nt-dont").checked) { try { await api("/api/settings", "PUT", {dismiss_notice: key}); await loadMeta(); } catch (e) {} }
+      resolve(value);
+    };
+    $("nt-acts").querySelectorAll("button").forEach(b => b.onclick = () => done(buttons[+b.dataset.i][1]));
+    d.oncancel = e => { e.preventDefault(); done(null); };
+    d.showModal();
+  });
+}
+function dismissed(key) { return (META.settings.dismissed_notices || []).includes(key); }
+async function maybeAskToken() {
+  const vh = META.vuln_help;
+  if (vh.token_env || (META.settings.vuln_intel || {}).cvedetails_token || dismissed(vh.notice_token)) return;
+  const go = await notice(vh.notice_token, "Falta o token do cvedetails.com",
+    `<p>Sem token, a priorização das vulnerabilidades usa só EPSS, CISA KEV e NVD. Para juntar os dados do cvedetails.com:</p>
+     <ol class="steps-list">${vh.steps.map(x => `<li>${esc(x)}</li>`).join("")}</ol>
+     <p><a href="${esc(vh.site)}" target="_blank" rel="noopener noreferrer">Abrir cvedetails.com</a></p>`,
+    [["Ir para Definições", "go", true], ["Agora não", null]]);
+  if (go === "go") show("definicoes");
+}
+async function confirmDownload() {
+  const vh = META.vuln_help;
+  if (dismissed(vh.notice_fp)) return true;
+  return await notice(vh.notice_fp, "Antes de descarregar: possíveis falsos positivos", `<p>${esc(vh.false_positives)}</p>`,
+    [["Descarregar", true, true], ["Cancelar", false]]) === true;
 }
 $("st-save").onclick = async () => {
   try {
@@ -613,6 +718,13 @@ $("st-test").onclick = async () => {
   say("st-msg", "A enviar…", true);
   try { await api("/api/settings/test-email", "POST", {to}); say("st-msg", "E-mail de teste enviado.", true); } catch (e) { say("st-msg", e.message); }
 };
+
+// A roda do rato não altera campos numéricos (nem listas) ao descer a página: só a página desliza.
+document.addEventListener("wheel", e => {
+  const el = e.target;
+  if (el instanceof HTMLInputElement && el.type === "number" && document.activeElement === el) el.blur();
+  if (el instanceof HTMLSelectElement && document.activeElement === el) el.blur();
+}, {passive: true, capture: true});
 
 // ---------- arranque
 async function loadMeta() { META = await api("/api/meta"); renderFlows(); renderReport(); renderSettings(); }
@@ -628,6 +740,7 @@ async function loadMeta() { META = await api("/api/meta"); renderFlows(); render
   $("sc-days").innerHTML = DAYS.map((d, i) => `<label><input type="checkbox" value="${i}" ${i === 0 ? "checked" : ""}>${d}</label>`).join("");
   renderFlows(); renderReport(); renderSettings(); scKind(); pollJobs();
   const h = location.hash.slice(1); show(TABS.some(([k]) => k === h) ? h : "analisar");
+  maybeAskToken();
 })();
 </script>
 </body>

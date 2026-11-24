@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -118,6 +119,15 @@ class BuildCommand(unittest.TestCase):
         rajada = ps.build_nmap_args(PortScanOptions(mode="rajada"), ["1.2.3.4"], elevated=True)
         self.assertIn("-T2", furtivo["args"])
         self.assertIn("-T4", rajada["args"])
+
+    def test_furtivo_always_spaces_probes_and_rajada_does_not(self):
+        furtivo = ps.build_nmap_args(PortScanOptions(mode="furtivo"), ["1.2.3.4"], elevated=True)["args"]
+        rajada = ps.build_nmap_args(PortScanOptions(mode="rajada"), ["1.2.3.4"], elevated=True)["args"]
+        self.assertEqual(furtivo[furtivo.index("--scan-delay") + 1], f"{ps.FURTIVO_SCAN_DELAY_MS}ms")
+        self.assertIn("--max-parallelism", furtivo)
+        self.assertNotIn("--scan-delay", rajada)
+        custom = ps.build_nmap_args(PortScanOptions(mode="furtivo", scan_delay_ms=1500), ["1.2.3.4"], elevated=True)["args"]
+        self.assertEqual(custom[custom.index("--scan-delay") + 1], "1500ms")
 
     def test_mode_defaults_table_matches_rajada_being_the_nmap_default_port_set(self):
         self.assertEqual(ps.MODE_DEFAULTS["furtivo"], {"preset": "conhecidas", "timing": "T2"})
@@ -344,7 +354,8 @@ class EndToEndScanIps(unittest.TestCase):
         srv = TcpServer()
         try:
             o = PortScanOptions(preset="personalizado", custom_ports=str(srv.port), mode="rajada")
-            result = run(ps.scan_ips(["127.0.0.1"], o))
+            with mock.patch.object(ps, "nmap_path", return_value=None):   # mesmo que o nmap esteja instalado
+                result = run(ps.scan_ips(["127.0.0.1"], o))
             self.assertEqual(result["engine"], "interno")
             self.assertEqual(result["targets"], ["127.0.0.1"])
             self.assertEqual({p["port"] for p in result["hosts"][0]["ports"]}, {srv.port})
@@ -379,12 +390,17 @@ class ConfigWiring(unittest.TestCase):
         self.assertEqual(stealth.port_scan.preset, "conhecidas")
         self.assertEqual(burst.port_scan.mode, "rajada")
 
-    def test_ports_module_disabled_by_default_even_when_listed(self):
-        # "completo" lista todos os módulos (inclui "ports"), mas port_scan.enabled fica False por omissão:
-        # o módulo é intrusivo e só corre quando pedido explicitamente.
+    def test_completo_scans_found_ips_but_only_in_spaced_stealth_mode(self):
+        # O "completo" analisa as portas de todos os IPs identificados, mas sempre no modo furtivo (espaçado).
         completo = ScanConfig.from_preset(["exemplo.pt"], "completo")
         self.assertIn("ports", completo.modules)
-        self.assertFalse(completo.port_scan.enabled)
+        self.assertTrue(completo.port_scan.enabled)
+        self.assertEqual(completo.port_scan.mode, "furtivo")
+        args = ps.build_nmap_args(completo.port_scan, ["1.2.3.4"], elevated=False)["args"]
+        self.assertIn("--scan-delay", args)
+
+    def test_port_scan_still_off_when_options_not_given(self):
+        self.assertFalse(PortScanOptions().enabled)
 
 
 class CollectTargetIps(unittest.TestCase):
@@ -409,3 +425,12 @@ class CollectTargetIps(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HiddenConsoleWindow(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "só no Windows")
+    def test_nmap_is_launched_without_a_console_window(self):
+        import subprocess
+        kw = ps._hidden_window_kwargs()
+        self.assertTrue(kw["creationflags"] & subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(kw["startupinfo"].wShowWindow, 0)

@@ -30,7 +30,8 @@ class LabScan(unittest.TestCase):
         cls.server = lab_server.serve(PORT)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         lab_server.Handler.visited.clear()
-        cls.result = asyncio.run(run_scan(ScanConfig.from_preset([URL], "completo")))
+        # Sem varrimento de portas: o laboratório testa a análise do site (as portas têm testes próprios).
+        cls.result = asyncio.run(run_scan(ScanConfig.from_preset([URL], "completo", port_scan={"enabled": False})))
         cls.t = cls.result["targets"][0]
         cls.exp = lab_server.EXPECTED
 

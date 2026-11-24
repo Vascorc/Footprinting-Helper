@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import threading
 from dataclasses import asdict
@@ -10,20 +11,22 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QLockFile, QObject, QSize, Qt, QTime, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QLockFile, QObject, QSize, Qt, QTime, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDateEdit, QDialog,
                                QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
-                               QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QStackedWidget,
+                               QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
                                QStyle, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser,
                                QTimeEdit, QVBoxLayout, QWidget)
 
 from .. import __version__, storage
 from ..config import DATA_DIR, MODULES, PortScanOptions, REPORT_SECTIONS
+from .. import cmdlog
+from ..engine import vuln_intel
 from ..engine.email_analysis import analyze_email
-from ..engine.port_scan import PORT_PRESETS, RISKY_PORTS, TIMING_LABELS, capabilities as port_scan_capabilities, preview_command
+from ..engine.port_scan import PORT_PRESETS, RAJADA_WARNING, RISKY_PORTS, TIMING_LABELS, capabilities as port_scan_capabilities, preview_command
 from ..engine.scan import _collect_target_ips
 from ..pipeline import all_flows, config_for, jobs
 from ..reports import builder
@@ -307,6 +310,25 @@ class Pages(QObject):
         return len(self.titles)
 
 
+class WheelGuard(QObject):
+    """A roda do rato nunca altera listas (QComboBox) nem campos numéricos/data/hora (QAbstractSpinBox):
+    passa o movimento para a página, que continua a deslizar. Para mudar o valor abre-se a lista ou
+    escreve-se/usa-se as setas. Evita alterar opções sem querer ao descer a página."""
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.Wheel and isinstance(obj, (QComboBox, QAbstractSpinBox)):
+            if isinstance(obj, QComboBox) and obj.view().isVisible():
+                return False                      # lista aberta: a roda percorre as opções, como é normal
+            parent = obj.parentWidget()
+            while parent is not None and not isinstance(parent, (QScrollArea, QAbstractItemView)):
+                parent = parent.parentWidget()
+            if parent is not None:
+                bar = parent.verticalScrollBar()
+                QApplication.sendEvent(bar, event)
+            return True                           # o campo não recebe a roda
+        return False
+
+
 class Bridge(QObject):
     """Leva resultados de threads de trabalho de volta à thread da interface."""
     done = Signal(object, object, object)
@@ -396,6 +418,16 @@ def fill(table: QTableWidget, rows: list[list[Any]], keys: list[Any] | None = No
     table.resizeRowsToContents()
 
 
+def vulns_rows(vulns: list[dict[str, Any]]) -> list[list[Any]]:
+    """Linhas da tabela de vulnerabilidades (a 1.ª coluna usa as etiquetas de gravidade Alta/Média/Baixa)."""
+    label = {"alta": "Alta", "media": "Média", "baixa": "Baixa"}
+    return [[label[v["severity"]], f"{v['priority_label'].split(' ')[0]} {v['cve']}", "; ".join(v.get("affected", [])),
+             "-" if v.get("cvss") is None else f"{v['cvss']:g}",
+             f"{v['epss']['epss']:.1%}" if v.get("epss") else "-", v.get("ease", "?"),
+             "Sim" if v.get("kev") else "", "Sim" if v.get("exploit_public") else "", f"{v.get('risk_score', 0):g}", v.get("mitigation", "")]
+            for v in vulns]
+
+
 def cell_text(table: QTableWidget, row: int, column: int) -> str:
     item = table.item(row, column)
     return item.data(Qt.UserRole + 1) if item else ""
@@ -436,9 +468,16 @@ class PortScanFieldSet(QWidget):
 
         form = QFormLayout()
         self.mode = QComboBox()
-        self.mode.addItem("Furtivo (portas conhecidas, com intervalos — não disparar alarmes)", "furtivo")
-        self.mode.addItem("Rajada (nmap básico, rápido)", "rajada")
+        self.mode.addItem("Conservador — espaçado (recomendado)", "furtivo")
+        self.mode.addItem("Rajada — rápido, mais alarmes", "rajada")
+        self.mode.setItemData(0, "Sondas espaçadas, uma de cada vez, para não disparar alarmes do IDS/IPS.", Qt.ToolTipRole)
+        self.mode.setItemData(1, RAJADA_WARNING, Qt.ToolTipRole)
         form.addRow("Modo:", self.mode)
+        self.rajada_warning = QLabel("⚠ " + RAJADA_WARNING)
+        self.rajada_warning.setWordWrap(True)
+        self.rajada_warning.setStyleSheet(f"color:{SEV_COLORS['alta']}")
+        form.addRow(self.rajada_warning)
+        self.mode.currentIndexChanged.connect(self._update_visibility)
         self.preset = QComboBox()
         for key, info in PORT_PRESETS.items():
             self.preset.addItem(info["label"], key)
@@ -460,13 +499,16 @@ class PortScanFieldSet(QWidget):
             self.scan_type.addItem(label, key)
         form.addRow("Tipo de varrimento:", self.scan_type)
         self.scripts = QComboBox()
-        for label, key in (("Nenhum", "none"), ("Básico", "basico"), ("Seguro ('safe' do nmap)", "seguro")):
+        for label, key in (("Nenhum", "none"), ("Básico", "basico"), ("Seguro ('safe' do nmap)", "seguro"),
+                           ("Vulnerabilidades (vulners: CVE e exploits)", "vulners"),
+                           ("Vulnerabilidades + básico", "vulners-basico")):
             self.scripts.addItem(label, key)
         form.addRow("Scripts (NSE):", self.scripts)
         lay.addLayout(form)
 
         self.service_version = QCheckBox("Identificar versão dos serviços")
-        self.os_detection = QCheckBox("Tentar identificar o sistema operativo (precisa de administrador/root)")
+        self.os_detection = QCheckBox("Identificar o sistema operativo")
+        self.os_detection.setToolTip("Tentar identificar o sistema operativo (precisa de administrador/root).")
         lay.addWidget(self.service_version)
         lay.addWidget(self.os_detection)
 
@@ -528,9 +570,30 @@ class PortScanFieldSet(QWidget):
         self.interface.setPlaceholderText("eth0")
         rf.addRow("Interface de rede:", self.interface)
         lay.addWidget(red)
+        self._fit_to_width()
         self.set_values({})
 
+    def _fit_to_width(self) -> None:
+        """As listas (QComboBox) não impõem a largura do texto mais comprido: encolhem com a janela e a lista
+        aberta mostra o texto todo; os formulários passam a etiqueta para cima quando falta espaço."""
+        for combo in self.findChildren(QComboBox):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(14)
+            combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            view = combo.view()
+            view.setMinimumWidth(max(view.sizeHintForColumn(0) + 40, 200))
+            view.setTextElideMode(Qt.ElideNone)
+            for i in range(combo.count()):
+                if not combo.itemData(i, Qt.ToolTipRole):
+                    combo.setItemData(i, combo.itemText(i), Qt.ToolTipRole)
+        for form in self.findChildren(QFormLayout):
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+            form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        for box in self.findChildren(QCheckBox):
+            box.setMinimumHeight(box.sizeHint().height())
+
     def _update_visibility(self) -> None:
+        self.rajada_warning.setVisible(self.mode.currentData() == "rajada")
         custom = self.preset.currentData() == "personalizado"
         self.custom_ports.setVisible(custom)
         self.custom_ports_label.setVisible(custom)
@@ -686,8 +749,19 @@ class PortScanDialog(QDialog):
                            " ".join(x for x in (p.get("product"), p.get("version")) if x) or "-"])
         fill(self.table, rows)
         out = f"Motor: {result.get('engine', '-')}  ·  guardado como {job['portscan_id']}"
+        if result.get("output_files"):
+            out += "\n\nOutputs dos comandos:\n" + "\n".join("- " + f for f in result["output_files"])
         if result.get("diff"):
             out += "\n\nMudou desde o último varrimento:\n" + "\n".join("- " + n for n in result["diff"])
+        vr = result.get("vulns") or {}
+        if vr.get("vulns"):
+            out += f"\n\nVulnerabilidades (CVE) por prioridade — {len(vr['vulns'])} candidatas:\n" + "\n".join(
+                f"- {v['priority_label'].split(' ')[0]} {v['cve']} ({', '.join(v['affected'][:2])}): "
+                f"{'; '.join(v['reasons'])}. {v['links']['nvd']}" for v in vr["vulns"][:20])
+            out += "\n" + vr.get("note", "")
+        for svc in vr.get("exploit_services", []):
+            out += (f"\n- {svc['ip']}:{svc['port']} {svc['product']}: {svc['exploits_total']} exploits públicos "
+                    f"({svc['exploits'][0]['url']})")
         if result.get("warnings"):
             out += "\n\nAvisos:\n" + "\n".join("- " + w for w in result["warnings"])
         self.output.setPlainText(out)
@@ -746,7 +820,7 @@ class MainWindow(QMainWindow):
                      "Relatório": "Escolha o que entra no relatório e se é enviado por e-mail no fim.",
                      "Resultados": "Histórico das análises, achados e relatórios.",
                      "Analisar e-mail": "Veja de onde veio uma mensagem e se é de confiança.",
-                     "Definições": "Organização, bandeja do sistema e servidor de e-mail."}
+                     "Definições": "Organização, bandeja do sistema, servidor de e-mail e token do cvedetails.com."}
         for title, build in (("Analisar", self.tab_scan), ("Fluxo de procura", self.tab_flows),
                              ("Agendamento", self.tab_schedule), ("Relatório", self.tab_report),
                              ("Resultados", self.tab_results), ("Analisar e-mail", self.tab_email),
@@ -988,6 +1062,7 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(slot)
             row.addWidget(btn)
         l.addLayout(row)
+        left.setMaximumWidth(460)          # a lista não precisa de mais; o espaço vai para o editor
         lay.addWidget(left, 2)
 
         right, r = card("Editar fluxo")
@@ -1002,13 +1077,19 @@ class MainWindow(QMainWindow):
         self.flow_mods: dict[str, QCheckBox] = {}
         steps = QGridLayout()
         steps.setColumnStretch(1, 1)
-        steps.setVerticalSpacing(6)
+        steps.setVerticalSpacing(8)
+        steps.setHorizontalSpacing(14)
         for row_i, (key, desc) in enumerate(MODULES.items()):
             cb = QCheckBox(key)
             cb.setChecked(True)
+            cb.setMinimumHeight(cb.sizeHint().height() + 4)
+            cb.setMinimumWidth(cb.sizeHint().width() + 6)
             self.flow_mods[key] = cb
             steps.addWidget(cb, row_i, 0, Qt.AlignTop)
-            steps.addWidget(hint(desc), row_i, 1)
+            label = hint(desc)
+            label.setMinimumWidth(120)
+            label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+            steps.addWidget(label, row_i, 1, Qt.AlignVCenter)
         r.addLayout(steps)
         form2 = QFormLayout()
         self.flow_depth = QSpinBox()
@@ -1017,7 +1098,8 @@ class MainWindow(QMainWindow):
         self.flow_pages = QSpinBox()
         self.flow_pages.setMaximumWidth(140)
         self.flow_pages.setRange(1, 500)
-        self.flow_js = QCheckBox("Renderizar JavaScript no crawler (mais lento; requer o Playwright)")
+        self.flow_js = QCheckBox("Renderizar JavaScript no crawler")
+        self.flow_js.setToolTip("Mais lento; requer o Playwright instalado.")
         form2.addRow("Profundidade do crawler:", self.flow_depth)
         form2.addRow("Máximo de páginas:", self.flow_pages)
         r.addLayout(form2)
@@ -1027,7 +1109,7 @@ class MainWindow(QMainWindow):
         pb = QVBoxLayout(self.flow_ports_box)
         pb.addWidget(hint("Corre depois do resto, sobre os IPs encontrados por http/DNS. É mais intrusivo: manda pacotes ao alvo."))
         self.flow_ports = PortScanFieldSet()
-        pb.addWidget(scrollable(self.flow_ports))
+        pb.addWidget(self.flow_ports)
         r.addWidget(self.flow_ports_box)
         self.flow_mods["ports"].toggled.connect(self.flow_ports_box.setEnabled)
         self.flow_note = hint("")
@@ -1039,7 +1121,10 @@ class MainWindow(QMainWindow):
         rr.addStretch(1)
         r.addLayout(rr)
         r.addStretch(1)
-        lay.addWidget(right, 3)
+        # O editor é comprido (opções da análise de IP): desliza na vertical, nunca na horizontal.
+        right_scroll = scrollable(right)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        lay.addWidget(right_scroll, 3)
         return w
 
     def refresh_flows(self, select: str | None = None) -> None:
@@ -1418,11 +1503,16 @@ class MainWindow(QMainWindow):
         self.res_findings = make_table(["Gravidade", "Área", "O que foi encontrado", "Como corrigir"], stretch=[2, 3])
         self.res_tech = make_table(["Categoria", "Tecnologia", "Versão", "Confiança", "Evidência"])
         self.res_ports = make_table(["IP", "Estado", "Porta", "Serviço", "Produto/versão"])
+        self.res_vulns = make_table(["Prioridade", "CVE", "Onde", "CVSS", "EPSS", "Facilidade", "KEV", "Exploit",
+                                     "Risco (0-10)", "Como corrigir"], stretch=[2, 9])
+        self.res_vulns.setToolTip("Duplo clique abre a página do CVE na NVD (com ligações para correções e exploits).")
+        self.res_vulns.cellDoubleClicked.connect(self._open_vuln)
         self.res_report = QTextBrowser()
         self.res_report.setOpenExternalLinks(True)
         self.res_tabs.addTab(self.res_findings, "Achados")
         self.res_tabs.addTab(self.res_tech, "Tecnologias")
         self.res_tabs.addTab(self.res_ports, "Portas")
+        self.res_tabs.addTab(self.res_vulns, "Vulnerabilidades")
         self.res_tabs.addTab(self.res_report, "Relatório completo")
         tabs_card, tl = card()
         tl.setContentsMargins(16, 8, 16, 12)
@@ -1492,6 +1582,14 @@ class MainWindow(QMainWindow):
                 ports_rows.append([h["ip"], h.get("status", "-"), f"{mark}{p['port']}/{p['protocol']}", p.get("service") or "-",
                                   " ".join(x for x in (p.get("product"), p.get("version")) if x) or "-"])
         fill(self.res_ports, ports_rows)
+        vulns = ((t.get("ports") or {}).get("vulns") or {}).get("vulns", [])
+        fill(self.res_vulns, vulns_rows(vulns), [v["links"]["nvd"] for v in vulns])
+
+    def _open_vuln(self, row: int, _column: int) -> None:
+        item = self.res_vulns.item(row, 0)
+        url = item.data(Qt.UserRole) if item else None
+        if url and str(url).startswith("https://"):
+            QDesktopServices.openUrl(QUrl(url))
 
     def analyze_ips(self) -> None:
         if not self.current_result:
@@ -1519,7 +1617,7 @@ class MainWindow(QMainWindow):
             path.write_text(builder.render_json(self.current_result, s["report"]), encoding="utf-8")
 
     def save_report(self, fmt: str) -> None:
-        if not self.current_result:
+        if not self.current_result or not self.confirm_report_download():
             return
         name, _ = QFileDialog.getSaveFileName(self, "Guardar relatório", f"footprint-{self.current_result['scan_id']}.{fmt}",
                                               f"{fmt.upper()} (*.{fmt})")
@@ -1531,7 +1629,7 @@ class MainWindow(QMainWindow):
                 self.error(f"Não foi possível guardar: {exc}")
 
     def open_pdf(self) -> None:
-        if self.current_result:
+        if self.current_result and self.confirm_report_download():
             path = storage.REPORTS_DIR / f"{self.current_result['scan_id']}.pdf"
             self._render("pdf", path)
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
@@ -1708,6 +1806,47 @@ class MainWindow(QMainWindow):
             sf.addRow(label, widget)
         sv.addLayout(sf)
         lay.addWidget(sbox)
+        obox, ol = card("Outputs dos comandos")
+        ol.addWidget(hint("O output de cada comando/ferramenta (nmap, DNS, vulners…) fica guardado em texto, um ficheiro "
+                          "por comando, numa pasta por fase (ip-discovery, dns, port-scan, vuln-lookup), dentro de "
+                          "'command-output' na pasta escolhida. Vazio = pasta de dados da aplicação."))
+        orow = QHBoxLayout()
+        self.set_outdir = QLineEdit()
+        self.set_outdir.setPlaceholderText(str(DATA_DIR))
+        browse = QPushButton("Escolher…")
+        browse.clicked.connect(self.choose_output_dir)
+        open_out = QPushButton("Abrir pasta")
+        open_out.clicked.connect(self.open_output_dir)
+        orow.addWidget(self.set_outdir, 1)
+        orow.addWidget(browse)
+        orow.addWidget(open_out)
+        ol.addLayout(orow)
+        lay.addWidget(obox)
+        vbox, vl = card("Vulnerabilidades: token do cvedetails.com")
+        vl.addWidget(hint("Com o token, a análise de IP junta aos CVE os indicadores de exploração do cvedetails.com. Sem ele "
+                          "continua a usar EPSS, CISA KEV e NVD, e o relatório leva só a ligação para cada CVE."))
+        links = QLabel(f"<a href='{vuln_intel.CVEDETAILS_SITE_URL}'>Abrir cvedetails.com (criar conta / iniciar sessão)</a>"
+                       f" · <a href='{vuln_intel.CVEDETAILS_DOCS_URL}'>documentação da API</a>")
+        links.setOpenExternalLinks(True)
+        links.setTextFormat(Qt.RichText)
+        vl.addWidget(links)
+        steps = QLabel("<ol style='margin:0'>" + "".join(f"<li>{x}</li>" for x in vuln_intel.CVEDETAILS_INSTRUCTIONS) + "</ol>")
+        steps.setTextFormat(Qt.RichText)
+        steps.setWordWrap(True)
+        vl.addWidget(steps)
+        vf = QFormLayout()
+        self.set_cvd = QLineEdit()
+        self.set_cvd.setEchoMode(QLineEdit.Password)
+        self.set_cvd.setPlaceholderText("cole aqui o token")
+        self.set_nvd = QLineEdit()
+        self.set_nvd.setEchoMode(QLineEdit.Password)
+        self.set_nvd.setPlaceholderText("opcional: nvd.nist.gov/developers/request-an-api-key")
+        vf.addRow("Token do cvedetails.com:", self.set_cvd)
+        vf.addRow("Chave da API da NVD:", self.set_nvd)
+        vl.addLayout(vf)
+        self.set_cvd_env = hint("")
+        vl.addWidget(self.set_cvd_env)
+        lay.addWidget(vbox)
         row = QHBoxLayout()
         save = primary("Guardar")
         save.clicked.connect(self.save_settings_form)
@@ -1735,6 +1874,12 @@ class MainWindow(QMainWindow):
         self.set_user.setText(smtp.get("username", ""))
         self.set_pass.setText(smtp.get("password", ""))
         self.set_from.setText(smtp.get("sender", ""))
+        self.set_outdir.setText(s.get("output_dir", ""))
+        vi = s.get("vuln_intel", {})
+        self.set_cvd.setText(vi.get("cvedetails_token", ""))
+        self.set_nvd.setText(vi.get("nvd_api_key", ""))
+        self.set_cvd_env.setText("Nota: a variável de ambiente FOOTPRINT_CVEDETAILS_TOKEN está definida e tem prioridade "
+                                 "sobre este campo." if os.environ.get("FOOTPRINT_CVEDETAILS_TOKEN") else "")
 
     def save_settings_form(self) -> bool:
         s = storage.load_settings()
@@ -1743,11 +1888,73 @@ class MainWindow(QMainWindow):
         s["ask_on_close"] = self.set_ask.isChecked()
         s["smtp"] = {"host": self.set_host.text().strip(), "port": self.set_port.value(), "security": self.set_sec.currentData(),
                      "username": self.set_user.text().strip(), "password": self.set_pass.text(), "sender": self.set_from.text().strip()}
+        s["output_dir"] = self.set_outdir.text().strip()
+        s["vuln_intel"] = {**s.get("vuln_intel", {}), "cvedetails_token": self.set_cvd.text().strip(),
+                           "nvd_api_key": self.set_nvd.text().strip()}
         storage.save_settings(s)
         self.settings = s
         self.load_report_options()
         self.info("Definições guardadas.")
         return True
+
+    def choose_output_dir(self) -> None:
+        name = QFileDialog.getExistingDirectory(self, "Pasta dos outputs dos comandos", self.set_outdir.text() or str(DATA_DIR))
+        if name:
+            self.set_outdir.setText(name)
+            self.save_settings_form()
+
+    def open_output_dir(self) -> None:
+        self.save_settings_form()
+        folder = cmdlog.base_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    # ------------------------------------------------------------------ avisos
+    def notice(self, key: str, title: str, text: str, buttons: list[tuple[str, Any, Any]], icon=None) -> Any:
+        """Caixa de aviso com 'Não mostrar novamente'. buttons: [(texto, valor, papel)]. Devolve o valor escolhido."""
+        box = QMessageBox(self)
+        box.setIcon(icon if icon is not None else QMessageBox.Information)
+        box.setWindowTitle("Footprinting Helper")
+        box.setTextFormat(Qt.RichText)
+        box.setText(f"<b>{title}</b>")
+        box.setInformativeText(text)
+        dont = QCheckBox("Não mostrar novamente")
+        box.setCheckBox(dont)
+        mapping = {box.addButton(label, role): value for label, value, role in buttons}
+        box.exec()
+        if dont.isChecked():
+            s = storage.load_settings()
+            s["dismissed_notices"] = sorted(set(s.get("dismissed_notices", [])) | {key})
+            storage.save_settings(s)
+        return mapping.get(box.clickedButton())
+
+    def maybe_ask_cvedetails_token(self) -> None:
+        s = storage.load_settings()
+        if (os.environ.get("FOOTPRINT_CVEDETAILS_TOKEN") or (s.get("vuln_intel") or {}).get("cvedetails_token")
+                or vuln_intel.NOTICE_CVEDETAILS in s.get("dismissed_notices", [])):
+            return
+        steps = "".join(f"<li>{x}</li>" for x in vuln_intel.CVEDETAILS_INSTRUCTIONS)
+        choice = self.notice(
+            vuln_intel.NOTICE_CVEDETAILS, "Falta o token do cvedetails.com",
+            "Sem token, a priorização das vulnerabilidades usa só EPSS, CISA KEV e NVD. Para juntar os dados do "
+            f"cvedetails.com:<ol>{steps}</ol>",
+            [("Ir para Definições", "go", QMessageBox.AcceptRole), ("Abrir cvedetails.com", "site", QMessageBox.ActionRole),
+             ("Agora não", None, QMessageBox.RejectRole)])
+        if choice == "site":
+            QDesktopServices.openUrl(QUrl(vuln_intel.CVEDETAILS_SITE_URL))
+        if choice in ("go", "site"):
+            self.tabs.setCurrentIndex(self.tabs.titles.index("Definições"))
+
+    def confirm_report_download(self) -> bool:
+        """Aviso de falsos positivos antes de guardar/abrir um relatório com CVE (pode ser desligado)."""
+        if not self.current_result or not vuln_intel.has_vulns(self.current_result):
+            return True
+        if vuln_intel.NOTICE_FALSE_POSITIVES in storage.load_settings().get("dismissed_notices", []):
+            return True
+        return self.notice(vuln_intel.NOTICE_FALSE_POSITIVES, "Antes de descarregar: possíveis falsos positivos",
+                           vuln_intel.FALSE_POSITIVE_NOTICE,
+                           [("Continuar", True, QMessageBox.AcceptRole), ("Cancelar", False, QMessageBox.RejectRole)],
+                           QMessageBox.Warning) is True
 
     def test_email(self) -> None:
         self.save_settings_form()
@@ -1800,6 +2007,8 @@ def main() -> int:
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("Footprinting Helper")
     app.setWindowIcon(app_icon())        # também nas caixas de aviso e de diálogo
+    app._wheel_guard = WheelGuard(app)   # a roda do rato não muda listas nem números ao deslizar a página
+    app.installEventFilter(app._wheel_guard)
     app.setQuitOnLastWindowClosed(False)
     apply_theme(app, storage.load_settings().get("theme", "dark") == "dark")
     # Duas instâncias correriam as mesmas rotinas duas vezes.
@@ -1813,6 +2022,7 @@ def main() -> int:
     window = MainWindow(app)
     server = listen_for_instances(window.show_window, window)
     window.show()
+    QTimer.singleShot(900, window.maybe_ask_cvedetails_token)
     code = app.exec()
     scheduler.shutdown()
     lock.unlock()

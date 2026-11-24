@@ -45,14 +45,31 @@ HEADER_INFO: dict[str, tuple[str, bool]] = {
 }
 
 # Cabeçalhos de segurança avaliados: (nome, gravidade se faltar, recomendação).
+# Nenhum destes é, sozinho, uma falha explorável: são proteções extra do browser. Por isso a gravidade base é
+# média/baixa (como no ZAP, Nessus ou Qualys); o resumo (engine/scan.py) sobe-a quando o contexto o justifica
+# (ex.: HSTS ou anti-clickjacking num site com login).
 SECURITY_HEADERS: list[tuple[str, str, str]] = [
-    ("strict-transport-security", "alta", "Ativar HSTS com max-age de pelo menos 31536000 e includeSubDomains."),
-    ("content-security-policy", "alta", "Definir uma CSP que restrinja as origens de scripts."),
-    ("x-frame-options", "media", "Usar DENY ou SAMEORIGIN, ou frame-ancestors na CSP."),
-    ("x-content-type-options", "media", "Definir como nosniff."),
+    ("strict-transport-security", "baixa", "Ativar HSTS com max-age de pelo menos 31536000 e includeSubDomains."),
+    ("content-security-policy", "baixa", "Definir uma CSP que restrinja as origens de scripts."),
+    ("x-frame-options", "baixa", "Usar DENY ou SAMEORIGIN, ou frame-ancestors na CSP."),
+    ("x-content-type-options", "baixa", "Definir como nosniff."),
     ("referrer-policy", "baixa", "Usar strict-origin-when-cross-origin ou mais restritivo."),
     ("permissions-policy", "baixa", "Desativar as funcionalidades do browser que o site não usa."),
 ]
+
+# O que está em causa, em linguagem simples (aparece no achado, antes da recomendação técnica).
+HEADER_RISK: dict[str, str] = {
+    "strict-transport-security": "sem HSTS, alguém na mesma rede do visitante (ex.: Wi-Fi público) pode manter a "
+                                 "ligação em HTTP sem cifra e ver ou alterar o que é enviado (ataque 'SSL stripping')",
+    "content-security-policy": "sem CSP não há uma segunda barreira: se o site tiver uma falha de injeção de "
+                               "JavaScript (XSS), o script do atacante corre sem restrições. Sozinho não é explorável",
+    "x-frame-options": "outro site pode mostrar este dentro de uma moldura invisível e levar o utilizador a clicar "
+                       "sem saber (clickjacking); só pesa em páginas com ações (login, formulários)",
+    "x-content-type-options": "o browser pode interpretar um ficheiro como outro tipo (ex.: texto como script); "
+                              "risco baixo e raro em browsers atuais",
+    "referrer-policy": "ao seguir links para fora, o browser pode enviar o endereço completo da página de origem",
+    "permissions-policy": "não limita o acesso a câmara, microfone, localização, etc. por scripts de terceiros",
+}
 
 
 def explain_headers(headers: httpx.Headers) -> list[dict[str, Any]]:

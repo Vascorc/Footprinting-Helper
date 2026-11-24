@@ -146,3 +146,20 @@ class FlowsWithPortScan(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VulnIntelSettings(unittest.TestCase):
+    def test_token_is_masked_kept_and_notice_can_be_dismissed(self):
+        r = CLIENT.put("/api/settings", json={"vuln_intel": {"cvedetails_token": "tok-123", "nvd_api_key": ""}})
+        self.assertEqual(r.status_code, 200)
+        self.assertNotEqual(r.json()["vuln_intel"]["cvedetails_token"], "tok-123")   # mascarado na API
+        masked = r.json()["vuln_intel"]["cvedetails_token"]
+        CLIENT.put("/api/settings", json={"vuln_intel": {"cvedetails_token": masked}})
+        from footprint import storage
+        self.assertEqual(storage.load_settings()["vuln_intel"]["cvedetails_token"], "tok-123")
+        r = CLIENT.put("/api/settings", json={"dismiss_notice": "false_positives_download"})
+        self.assertIn("false_positives_download", r.json()["dismissed_notices"])
+        self.assertNotIn("bogus", CLIENT.put("/api/settings", json={"dismiss_notice": "bogus"}).json()["dismissed_notices"])
+        meta = CLIENT.get("/api/meta").json()["vuln_help"]
+        self.assertTrue(meta["docs"].startswith("https://www.cvedetails.com/"))
+        self.assertTrue(meta["steps"])

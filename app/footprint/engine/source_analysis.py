@@ -21,8 +21,8 @@ IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js")
 # Alertas em comentários: (rotulo, regex, gravidade).
 COMMENT_ALERTS: list[tuple[str, re.Pattern, str]] = [
     ("Credenciais", re.compile(r"passw(?:or)?d|pwd\s*[:=]|senha|secret|api[_-]?key|token\s*[:=]", re.I), "alta"),
-    ("Endereço IP", IP_RX, "media"),
-    ("Caminho interno", re.compile(r"(?:[A-Za-z]:\\[\w\\.-]+|/(?:var|home|etc|usr|opt|srv)/[\w/.-]+)"), "media"),
+    ("Endereço IP", IP_RX, "baixa"),
+    ("Caminho interno", re.compile(r"(?:[A-Za-z]:\\[\w\\.-]+|/(?:var|home|etc|usr|opt|srv)/[\w/.-]+)"), "baixa"),
     ("SQL", re.compile(r"\b(?:select\s+.+\s+from|insert\s+into|update\s+\w+\s+set|delete\s+from)\b", re.I), "media"),
     ("Nota de desenvolvimento", re.compile(r"\b(?:todo|fixme|hack|xxx|debug|tempor[aá]rio)\b", re.I), "baixa"),
 ]

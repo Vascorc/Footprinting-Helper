@@ -133,11 +133,12 @@ async def analyze_dns(host: str, client=None, timeout: float = 8.0) -> dict[str,
 
     findings = []
     if any(t["allowed"] for t in transfers):
-        findings.append({"severity": "alta", "text": "Transferência de zona (AXFR) aberta em pelo menos um servidor de nomes."})
+        findings.append({"severity": "media", "text": "Transferência de zona (AXFR) aberta em pelo menos um servidor de "
+                                                      "nomes: qualquer pessoa obtém a lista completa de nomes e IPs do domínio."})
     if not base.get("CAA"):
         findings.append({"severity": "baixa", "text": "Sem registo CAA: qualquer autoridade pode emitir certificados para o domínio."})
     if len(nameservers) == 1:
-        findings.append({"severity": "media", "text": "Só existe um servidor de nomes; não ha redundância."})
+        findings.append({"severity": "baixa", "text": "Só existe um servidor de nomes; se falhar, o domínio deixa de resolver (falta redundância)."})
 
     return {
         "domain": domain,

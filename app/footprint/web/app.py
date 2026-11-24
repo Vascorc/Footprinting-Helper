@@ -1,6 +1,7 @@
 """Interface gráfica: servidor web local (só 127.0.0.1) com a aplicacao numa página."""
 from __future__ import annotations
 
+import os
 import re
 import threading
 import webbrowser
@@ -14,8 +15,10 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 
 from .. import __version__, storage
 from ..config import MODULES, PortScanOptions, REPORT_SECTIONS
+from .. import cmdlog
+from ..engine import vuln_intel
 from ..engine.email_analysis import analyze_email
-from ..engine.port_scan import PORT_PRESETS, TIMING_LABELS, capabilities as port_scan_capabilities, preview_command
+from ..engine.port_scan import PORT_PRESETS, RAJADA_WARNING, TIMING_LABELS, capabilities as port_scan_capabilities, preview_command
 from ..pipeline import all_flows, config_for, jobs
 from ..reports import builder
 from ..reports.mailer import MailError, send_report
@@ -54,6 +57,9 @@ async def local_only(request: Request, call_next):
 def _public_settings() -> dict[str, Any]:
     s = storage.load_settings()
     s["smtp"] = {**s["smtp"], "password": MASK if s["smtp"].get("password") else ""}
+    vi = s.get("vuln_intel", {})
+    s["vuln_intel"] = {**vi, "cvedetails_token": MASK if vi.get("cvedetails_token") else "",
+                       "nvd_api_key": MASK if vi.get("nvd_api_key") else ""}
     return s
 
 
@@ -75,7 +81,12 @@ def index() -> str:
 @app.get("/api/meta")
 def meta() -> dict[str, Any]:
     return {"version": __version__, "modules": MODULES, "report_sections": REPORT_SECTIONS,
-            "flows": all_flows(), "settings": _public_settings()}
+            "flows": all_flows(), "settings": _public_settings(),
+            "vuln_help": {"site": vuln_intel.CVEDETAILS_SITE_URL, "docs": vuln_intel.CVEDETAILS_DOCS_URL,
+                          "steps": vuln_intel.CVEDETAILS_INSTRUCTIONS, "false_positives": vuln_intel.FALSE_POSITIVE_NOTICE,
+                          "notice_token": vuln_intel.NOTICE_CVEDETAILS, "notice_fp": vuln_intel.NOTICE_FALSE_POSITIVES,
+                          "token_env": bool(os.environ.get("FOOTPRINT_CVEDETAILS_TOKEN"))},
+            "command_output": {"dir": str(cmdlog.base_dir()), "phases": cmdlog.PHASES}}
 
 
 # ---- análises -------------------------------------------------------------
@@ -228,7 +239,7 @@ def _ip_candidates(result: dict[str, Any]) -> dict[str, Any]:
 def port_scan_meta() -> dict[str, Any]:
     caps = port_scan_capabilities()
     return {"presets": PORT_PRESETS, "timing_labels": TIMING_LABELS, "capabilities": caps,
-            "default_options": asdict(PortScanOptions())}
+            "default_options": asdict(PortScanOptions()), "rajada_warning": RAJADA_WARNING}
 
 
 @app.get("/api/results/{scan_id}/ip-candidates")
@@ -358,6 +369,17 @@ def save_settings(payload: dict = Body(...)) -> dict[str, Any]:
                      "password": s["smtp"].get("password", "") if password == MASK else password}
     if "organization" in payload:
         s["organization"] = str(payload["organization"])[:120]
+    if "output_dir" in payload:
+        s["output_dir"] = str(payload.get("output_dir") or "").strip()[:400]
+    if isinstance(payload.get("vuln_intel"), dict):
+        new, cur = payload["vuln_intel"], s.get("vuln_intel", {})
+        for key in ("cvedetails_token", "nvd_api_key"):
+            if key in new:
+                value = str(new.get(key) or "").strip()[:200]
+                cur[key] = cur.get(key, "") if value == MASK else value
+        s["vuln_intel"] = cur
+    if payload.get("dismiss_notice") in (vuln_intel.NOTICE_CVEDETAILS, vuln_intel.NOTICE_FALSE_POSITIVES):
+        s["dismissed_notices"] = sorted(set(s.get("dismissed_notices", [])) | {payload["dismiss_notice"]})
     storage.save_settings(s)
     return _public_settings()
 

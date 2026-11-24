@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import MODULES, REPORT_SECTIONS
+from ..engine.port_scan import mode_label
 from ..storage import REPORTS_DIR
 
 SEV_ORDER = {"alta": 0, "media": 1, "baixa": 2}
@@ -18,7 +19,7 @@ SEV_LABEL = {"alta": "Alta", "media": "Média", "baixa": "Baixa"}
 SEV_COLOR = {"alta": "#b42318", "media": "#b54708", "baixa": "#3b6b3b"}
 # Secção do relatório -> chave dos dados em bruto (para o JSON filtrado).
 SECTION_DATA = {"http": "http", "seguranca": "http", "tech": "tech", "source": "source",
-                "urls": "urls", "crawler": "crawler", "dns": "dns", "active": "active", "ports": "ports"}
+                "urls": "urls", "crawler": "crawler", "dns": "dns", "active": "active", "ports": "ports", "vulns": "ports"}
 
 Block = dict[str, Any]
 
@@ -27,6 +28,70 @@ def H(text: str, level: int = 2) -> Block: return {"t": "h", "level": level, "te
 def P(text: str) -> Block: return {"t": "p", "text": text}
 def T(headers: list[str], rows: list[list[Any]]) -> Block: return {"t": "table", "headers": headers, "rows": rows}
 def L(items: list[str]) -> Block: return {"t": "list", "items": items}
+def LK(label: str, links: list[tuple[str, str]]) -> Block: return {"t": "links", "label": label, "links": links}
+
+
+def _vuln_blocks(vr: dict[str, Any]) -> list[Block]:
+    """Secção de vulnerabilidades: tabela priorizada, exploits/correções por CVE e plano de remediação."""
+    vulns = vr.get("vulns", [])
+    b: list[Block] = [H("Vulnerabilidades conhecidas (CVE) e prioridade de correção")]
+    c = vr.get("counts", {})
+    b.append(P(f"{len(vulns)} CVE candidatos nos serviços expostos: {c.get(1, c.get('1', 0))} de prioridade imediata (P1), "
+               f"{c.get(2, c.get('2', 0))} alta (P2), {c.get(3, c.get('3', 0))} média (P3), {c.get(4, c.get('4', 0))} baixa (P4). "
+               "Ordenados do mais fácil/provável de explorar para o menos."))
+    b.append(P("Como se prioriza: P1 = explorada ativamente (CISA KEV / SSVC 'active'), ou exploit público ou EPSS ≥ 50% "
+               "com CVSS ≥ 9; P2 = exploit público, EPSS ≥ 10%, ou CVSS ≥ 9 explorável pela rede sem autenticação "
+               "nem interação; P3 = CVSS ≥ 7 ou EPSS ≥ 1%; P4 = o resto. EPSS = probabilidade (FIRST.org) de "
+               "exploração nos próximos 30 dias. 'Risco' está na escala do CVSS (0 a 10): parte do CVSS base e sobe com "
+               "EPSS, CISA KEV e exploit público, e com a facilidade de exploração."))
+    if vr.get("sources"):
+        b.append(P("Fontes: " + "; ".join(f"{k}: {v}" for k, v in vr["sources"].items()) + "."))
+    if vulns:
+        b.append(T(["Prioridade", "CVE", "Onde", "CVSS", "EPSS", "Facilidade", "KEV", "Exploit", "Risco (0-10)"],
+                   [[{"sev": v["severity"], "label": v["priority_label"].split(" ")[0]}, v["cve"],
+                     _c("; ".join(v.get("affected", [])), 70), "-" if v.get("cvss") is None else f"{v['cvss']:g}",
+                     f"{v['epss']['epss']:.1%}" if v.get("epss") else "-", v.get("ease", "?"),
+                     "Sim" if v.get("kev") else "", "Sim" if v.get("exploit_public") else "", f"{v.get('risk_score', 0):g}"]
+                    for v in vulns[:80]]))
+        if len(vulns) > 80:
+            b.append(P(f"(mais {len(vulns) - 80} CVE de prioridade inferior no relatório JSON)"))
+    detailed = [v for v in vulns if v["priority"] <= 3][:30]
+    if detailed:
+        b.append(H("Exploits públicos e correções por CVE", 3))
+        for v in detailed:
+            info = [v["priority_label"]] + v.get("reasons", [])
+            b.append(P(f"{v['cve']} — " + "; ".join(info) + "." + (f" {v['description']}" if v.get("description") else "")))
+            refs = [("NVD", v["links"]["nvd"]), ("CVEdetails", v["links"]["cvedetails"]), ("Vulners", v["links"]["vulners"]),
+                    ("EUVD (ENISA)", v["links"]["euvd"])]
+            b.append(LK("Referências", refs))
+            exp = [(f"Exploit {i + 1}", u) for i, u in enumerate(v.get("exploit_refs", []))]
+            exp.append(("Pesquisa Exploit-DB", v["links"]["exploitdb_search"]))
+            b.append(LK("Exploits/PoC (só para validar a exposição)", exp))
+            if v.get("patch_refs"):
+                b.append(LK("Correções/avisos do fabricante", [(f"Correção {i + 1}", u) for i, u in enumerate(v["patch_refs"])]))
+            if v.get("kev"):
+                k = v["kev"]
+                b.append(P(f"CISA KEV desde {k.get('dateAdded')}: {k.get('requiredAction')}"
+                           + (" Usada em campanhas de ransomware." if str(k.get("knownRansomwareCampaignUse")).lower() == "known" else "")))
+            if v.get("cvedetails"):
+                b.append(P("cvedetails.com: " + ", ".join(f"{k}={val}" for k, val in v["cvedetails"].get("fields", {}).items())))
+    if vr.get("exploit_services"):
+        b.append(H("Serviços com exploits públicos conhecidos (vulners)", 3))
+        for svc in vr["exploit_services"]:
+            b.append(P(f"{svc['ip']}:{svc['port']}/{svc['protocol']} {svc['product'] or svc['service'] or ''} — "
+                       f"{svc['exploits_total']} referências de exploits públicos."))
+            b.append(LK("Exploits", [(f"{e['source']} {e['id']}" + (f" (CVSS {e['cvss']:g})" if e.get("cvss") else ""), e["url"])
+                                     for e in svc["exploits"][:15]]))
+    if vulns:
+        b.append(H("Plano de remediação (por ordem de prioridade)", 3))
+        b.append(L([f"{i + 1}. [{v['priority_label'].split(' ')[0]}] {v['cve']}: {v['mitigation']}"
+                    for i, v in enumerate([v for v in vulns if v["priority"] <= 3][:25])]
+                   + ["Depois: voltar a correr a análise de IP para verificar (a comparação com o varrimento anterior "
+                      "mostra o que mudou) e manter a monitorização (IDS/IPS, SIEM) sobre estes serviços."]))
+    # O aviso de falsos positivos não vai no relatório: é mostrado ao descarregar (pode ser desligado).
+    if vr.get("warnings"):
+        b.append(L(vr["warnings"]))
+    return b
 
 
 def _c(v: Any, n: int = 110) -> str:
@@ -188,7 +253,7 @@ def _target_blocks(t: dict[str, Any], sections: list[str], min_sev: str) -> list
     if "ports" in sections and ports:
         b.append(H("Varrimento de portas (análise de IP)"))
         opts = ports.get("options") or {}
-        b.append(P(f"Motor: {ports.get('engine', '-')} · modo: {opts.get('mode', '-')} · "
+        b.append(P(f"Motor: {ports.get('engine', '-')} · modo: {mode_label(opts.get('mode'))} · "
                    f"alvos: {', '.join(ports.get('targets', []))}."))
         rows = []
         for h in ports.get("hosts", []):
@@ -213,6 +278,8 @@ def _target_blocks(t: dict[str, Any], sections: list[str], min_sev: str) -> list
             b.append(L(ports["warnings"]))
         if ports.get("commands"):
             b.append(P("Comando(s) usado(s): " + " ; ".join(" ".join(map(str, cmd)) for cmd in ports["commands"])))
+    if ("vulns" in sections or "ports" in sections) and ports.get("vulns"):
+        b.extend(_vuln_blocks(ports["vulns"]))
 
     act = t.get("active") or {}
     if "active" in sections and act:
@@ -262,13 +329,22 @@ h2{font-size:17px;margin-top:26px}.cover{background:var(--card);border:1px solid
 .tw{overflow-x:auto}table{border-collapse:collapse;width:100%;background:var(--card);font-size:13.5px;margin:10px 0}
 th,td{border:1px solid var(--line);padding:6px 9px;text-align:left;vertical-align:top;overflow-wrap:anywhere}
 th{background:rgba(127,127,127,.12)}.sev{color:#fff;border-radius:4px;padding:1px 8px;font-size:12px;white-space:nowrap}
-ul{margin:6px 0 10px 20px;padding:0}li{overflow-wrap:anywhere}
+ul{margin:6px 0 10px 20px;padding:0}li{overflow-wrap:anywhere}a{color:var(--accent)}.links{font-size:13.5px;margin:2px 0 10px}
+h3{font-size:15px;margin-top:20px}
 """
+
+
+def _sev_text(v: dict[str, Any]) -> str:
+    return v.get("label") or SEV_LABEL[v["sev"]]
+
+
+def _safe_url(u: str) -> str:
+    return u if u.startswith(("https://", "http://")) else "#"
 
 
 def _cell_html(v: Any) -> str:
     if isinstance(v, dict) and "sev" in v:
-        return f'<span class="sev" style="background:{SEV_COLOR[v["sev"]]}">{SEV_LABEL[v["sev"]]}</span>'
+        return f'<span class="sev" style="background:{SEV_COLOR[v["sev"]]}">{html.escape(_sev_text(v))}</span>'
     return html.escape("" if v is None else str(v))
 
 
@@ -286,6 +362,10 @@ def render_html(result: dict[str, Any], options: dict[str, Any], organization: s
             out.append(f"<p>{html.escape(blk['text'])}</p>")
         elif blk["t"] == "list":
             out.append("<ul>" + "".join(f"<li>{html.escape(i)}</li>" for i in blk["items"]) + "</ul>")
+        elif blk["t"] == "links":
+            out.append(f"<p class='links'><span class='muted'>{html.escape(blk['label'])}:</span> " + " · ".join(
+                f"<a href='{html.escape(_safe_url(u))}' target='_blank' rel='noopener noreferrer'>{html.escape(t)}</a>"
+                for t, u in blk["links"]) + "</p>")
         elif blk["t"] == "table":
             out.append("<div class='tw'><table><tr>" + "".join(f"<th>{html.escape(h)}</th>" for h in blk["headers"]) + "</tr>" +
                        "".join("<tr>" + "".join(f"<td>{_cell_html(c)}</td>" for c in row) + "</tr>" for row in blk["rows"]) +
@@ -297,7 +377,7 @@ def render_html(result: dict[str, Any], options: dict[str, Any], organization: s
 # ---- Markdown -------------------------------------------------------------
 def _cell_md(v: Any) -> str:
     if isinstance(v, dict) and "sev" in v:
-        return SEV_LABEL[v["sev"]]
+        return _sev_text(v)
     return ("" if v is None else str(v)).replace("|", "\\|").replace("\n", " ")
 
 
@@ -312,6 +392,8 @@ def render_markdown(result: dict[str, Any], options: dict[str, Any], organizatio
             out += [blk["text"], ""]
         elif blk["t"] == "list":
             out += [f"- {i}" for i in blk["items"]] + [""]
+        elif blk["t"] == "links":
+            out += [f"{blk['label']}: " + " · ".join(f"[{t}]({_safe_url(u)})" for t, u in blk["links"]), ""]
         elif blk["t"] == "table":
             out.append("| " + " | ".join(blk["headers"]) + " |")
             out.append("|" + "---|" * len(blk["headers"]))
@@ -389,9 +471,13 @@ def render_pdf(result: dict[str, Any], options: dict[str, Any], path: Path, orga
             story.append(ListFlowable([ListItem(Paragraph(esc(i), cell), leftIndent=10) for i in blk["items"]],
                                       bulletType="bullet", bulletFontSize=6, leftIndent=12))
             story.append(Spacer(1, 2 * mm))
+        elif blk["t"] == "links":
+            story.append(Paragraph(f"<font color='grey'>{esc(blk['label'])}:</font> " + " · ".join(
+                f"<link href='{esc(_safe_url(u))}' color='#1f5fa8'>{esc(t)}</link>" for t, u in blk["links"]), cell))
+            story.append(Spacer(1, 1.5 * mm))
         elif blk["t"] == "table" and blk["rows"]:
             n = len(blk["headers"])
-            sample = [blk["headers"]] + [["" if isinstance(c, dict) else str(c or "") for c in r] for r in blk["rows"][:40]]
+            sample = [blk["headers"]] + [[_sev_text(c) if isinstance(c, dict) else str(c or "") for c in r] for r in blk["rows"][:40]]
             weights = [max(9, min(48, max(len(r[i]) for r in sample))) for i in range(n)]
             col_w = [width * w / sum(weights) for w in weights]
             data = [[Paragraph(esc(hd), head) for hd in blk["headers"]]]
@@ -402,7 +488,7 @@ def render_pdf(result: dict[str, Any], options: dict[str, Any], path: Path, orga
                 cells = []
                 for ci, c in enumerate(row):
                     if isinstance(c, dict) and "sev" in c:
-                        cells.append(Paragraph(f"<b>{SEV_LABEL[c['sev']]}</b>", ParagraphStyle("sv", parent=cell, textColor=colors.white)))
+                        cells.append(Paragraph(f"<b>{esc(_sev_text(c))}</b>", ParagraphStyle("sv", parent=cell, textColor=colors.white)))
                         style.append(("BACKGROUND", (ci, ri), (ci, ri), colors.HexColor(SEV_COLOR[c["sev"]])))
                     else:
                         cells.append(Paragraph(esc(c), cell))

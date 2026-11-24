@@ -31,6 +31,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "flows": {},          # fluxos de procura criados pelo utilizador
     "default_flow": "completo",
     "organization": "",
+    # Fontes de vulnerabilidades: chaves opcionais (também por FOOTPRINT_NVD_API_KEY / FOOTPRINT_CVEDETAILS_TOKEN).
+    "vuln_intel": {"nvd_api_key": "", "cvedetails_token": "", "nvd_limit": 0},
+    "dismissed_notices": [],
+    "output_dir": "",          # pasta-base dos outputs dos comandos ("" = pasta de dados); ver cmdlog.py   # avisos que o utilizador pediu para não voltar a mostrar
 }
 
 
@@ -61,7 +65,7 @@ def load_settings() -> dict[str, Any]:
     data = _read(SETTINGS_FILE, DEFAULT_SETTINGS)
     for key, value in DEFAULT_SETTINGS.items():
         if isinstance(value, dict):
-            data[key] = {**value, **data.get(key, {})} if key in ("report", "smtp") else data.get(key, {})
+            data[key] = {**value, **data.get(key, {})} if key in ("report", "smtp", "vuln_intel") else data.get(key, {})
         else:
             data.setdefault(key, value)
     # A palavra-passe SMTP pode vir do ambiente, para não ficar em disco.
@@ -145,7 +149,7 @@ def list_portscans() -> list[dict[str, Any]]:
         scan = r.get("result") or {}
         out.append({
             "id": r.get("id", path.stem), "started_at": r.get("started_at"), "targets": r.get("targets", []),
-            "mode": (r.get("options") or {}).get("mode"), "engine": scan.get("engine"),
+            "mode": {"furtivo": "conservador"}.get((r.get("options") or {}).get("mode"), (r.get("options") or {}).get("mode")), "engine": scan.get("engine"),
             "source_scan_id": r.get("source_scan_id"),
             "open_ports": sum(1 for h in scan.get("hosts", []) for p in h.get("ports", []) if p.get("state") == "open"),
         })

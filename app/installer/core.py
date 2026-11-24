@@ -28,7 +28,25 @@ ASSETS = APP / "footprint" / "assets"
 ICON_ICO = ASSETS / "app.ico"
 ICON_PNG = ASSETS / "logo-512.png"
 LAUNCHERS = ("build.sh", "open-in-cmd.sh", "open-gui-interface.sh")
-PACKAGES_EXPECTED = 34          # nº aproximado de "Collecting" numa instalação limpa
+# Verifica se as bibliotecas já instaladas no ambiente estão inteiras: cada pacote tem o seu RECORD e os
+# principais importam-se. Sai com erro (e o instalador recria o ambiente) se algum estiver danificado.
+VENV_PROBE = """
+import importlib, importlib.metadata as md, sys
+names = set()
+for d in md.distributions():
+    name = (d.metadata.get("Name") or "?").lower()
+    if d.files is None:
+        sys.exit("pacote sem RECORD: " + name)
+    names.add(name)
+for dist, module in (("httpx", "httpx"), ("beautifulsoup4", "bs4"), ("dnspython", "dns.asyncresolver"),
+                     ("reportlab", "reportlab"), ("fastapi", "fastapi"), ("pyside6-essentials", "PySide6.QtCore")):
+    if dist in names:
+        try:
+            importlib.import_module(module)
+        except Exception as exc:
+            sys.exit(f"{dist} danificado: {exc}")
+"""
+PACKAGES_EXPECTED = 34         # nº aproximado de "Collecting" numa instalação limpa
 CANCEL = threading.Event()
 
 Emit = Callable[[dict[str, Any]], None]
@@ -346,6 +364,13 @@ def install(opts: Options, emit: Emit) -> Result:
     if py.exists():
         code, _ = runner.run([str(py), "--version"], log)
         healthy = code == 0
+        if healthy:
+            # Um ambiente pode arrancar o Python e ter as bibliotecas danificadas (pastas vazias, sem RECORD),
+            # e aí o pip falha ao reinstalar. Nesse caso recria-se o ambiente do zero.
+            code, tail = runner.run([str(py), "-c", VENV_PROBE], log)
+            if code != 0:
+                healthy = False
+                log("O ambiente isolado está danificado (" + (tail[-1] if tail else "?") + "); a recriar do zero.")
     if healthy:
         log("O ambiente isolado já existe; a reutilizar.")
     else:

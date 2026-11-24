@@ -5,7 +5,7 @@ observar o que já é público), por isso quem usa este módulo tem de confirmar
 (ver ``PortScanOptions`` e a confirmação pedida no CLI/GUI/web) e os limites de alvos/portas abaixo.
 
 Duas filosofias de utilização, ambas pedidas explicitamente:
-  - "furtivo" (por omissão): só as portas de serviços conhecidos, com intervalos entre sondas (-T2),
+  - "conservador" (por omissão; identificador interno "furtivo"): só as portas de serviços conhecidos, com intervalos entre sondas (-T2),
     para um exercício de autoavaliação normal não disparar alarmes de IDS/IPS.
   - "rajada": um nmap "básico" (sem otimizações de descrição), com o conjunto de portas por omissão do
     próprio nmap (top 1000) e o perfil de tempo agressivo (-T4), para quando se quer ser rápido.
@@ -27,6 +27,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from .. import cmdlog
 from ..config import PortScanOptions
 from .net import resolve_ips
 
@@ -35,6 +36,19 @@ MAX_PORTS_CUSTOM = 20000          # limite de portas numa lista personalizada
 FALLBACK_MAX_PORTS = 12000        # limite de portas no scanner interno (sem nmap) por alvo
 DEFAULT_CONNECT_TIMEOUT = 1.2     # segundos, por porta, no scanner interno
 DEFAULT_OVERALL_TIMEOUT = 25 * 60  # tecto de segurança para um varrimento nmap
+FURTIVO_SCAN_DELAY_MS = 500       # intervalo entre sondas no modo furtivo, se o utilizador não indicar outro
+
+
+def _hidden_window_kwargs() -> dict[str, Any]:
+    """No Windows, lança o nmap sem abrir janela de consola (a app corre com pythonw, sem consola própria,
+    e sem isto cada varrimento abria uma janela preta)."""
+    if os.name != "nt":
+        return {}
+    import subprocess
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = 0  # SW_HIDE
+    return {"creationflags": subprocess.CREATE_NO_WINDOW, "startupinfo": info}
 
 
 class PortScanError(Exception):
@@ -136,9 +150,18 @@ PORT_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 # Perfil de tempo do nmap (-T0 a -T5); ver `man nmap`. "scripts" descreve o que --script=X faz.
-TIMING_LABELS = {"T0": "Paranoico (uma sonda a cada 5 min)", "T1": "Furtivo (uma sonda a cada 15 s)",
+TIMING_LABELS = {"T0": "Paranoico (uma sonda a cada 5 min)", "T1": "Muito lento (uma sonda a cada 15 s)",
                  "T2": "Educado (mais lento, menos carga/deteção)", "T3": "Normal (por omissão do nmap)",
                  "T4": "Agressivo (rápido, assume rede fiável)", "T5": "Insano (o mais rápido; perde fiabilidade)"}
+RAJADA_WARNING = ("Atenção: no modo rajada as sondas são disparadas todas de seguida, sem intervalos. A probabilidade de fazer soar os alarmes do IDS/IPS ou da firewall (e de bloquearem o vosso IP) é muito maior. Use-o só com autorização clara para isso e, de preferência, com a equipa de segurança avisada.")
+# Nome de cada modo na interface e nos relatórios ("furtivo" soava a ataque; é o modo cuidadoso).
+MODE_LABELS = {"furtivo": "conservador", "rajada": "rajada"}
+
+
+def mode_label(mode: str | None) -> str:
+    return MODE_LABELS.get(mode or "", mode or "-")
+
+
 MODE_DEFAULTS = {
     "furtivo": {"preset": "conhecidas", "timing": "T2"},
     "rajada": {"preset": "top1000", "timing": "T4"},
@@ -147,7 +170,13 @@ SCRIPT_SETS = {
     "none": None,
     "basico": "banner,http-title,http-server-header,ssl-cert",
     "seguro": "safe",
+    # vulners: cruza o produto/versão detetado (-sV) com a base vulners.com e devolve CVEs e exploits públicos
+    # conhecidos. Não manda nada de novo ao alvo (a consulta é feita ao vulners.com), por isso é "safe".
+    "vulners": "vulners",
+    "vulners-basico": "vulners,banner,http-title,http-server-header,ssl-cert",
 }
+# Scripts que só funcionam com a deteção de versões (-sV) ligada.
+_NEEDS_VERSION = ("vulners",)
 # Opções que precisam de criar pacotes em bruto: só funcionam com o nmap e privilégios elevados.
 RAW_PACKET_FEATURES = ("scan_type=syn", "os_detection", "spoof_mac", "spoof_ip", "decoys", "fragment_packets")
 
@@ -199,7 +228,8 @@ def nmap_version(path: str | None = None) -> str | None:
         return None
     try:
         import subprocess
-        out = subprocess.run([path, "-V"], capture_output=True, text=True, timeout=5).stdout
+        out = subprocess.run([path, "-V"], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL,
+                             **_hidden_window_kwargs()).stdout
         m = re.search(r"Nmap version (\S+)", out)
         return m.group(1) if m else None
     except Exception:
@@ -349,8 +379,13 @@ def build_nmap_args(options: PortScanOptions, targets: list[str], elevated: bool
         args.append("-Pn")  # os IPs já vieram de http/DNS que responderam; não depender do ping ICMP
 
     args.append(f"-{_timing_template(options)}")
-    if options.scan_delay_ms:
-        args += ["--scan-delay", f"{options.scan_delay_ms}ms"]
+    delay = options.scan_delay_ms
+    if not delay and options.mode == "furtivo":
+        delay = FURTIVO_SCAN_DELAY_MS   # por omissão o modo furtivo espaça sempre as sondas (nunca em rajada)
+    if delay:
+        args += ["--scan-delay", f"{delay}ms"]
+    if options.mode == "furtivo" and not options.max_rate:
+        args += ["--max-parallelism", "1"]
     if options.max_rate:
         args += ["--max-rate", str(options.max_rate)]
     if options.host_timeout:
@@ -360,12 +395,14 @@ def build_nmap_args(options: PortScanOptions, targets: list[str], elevated: bool
     if options.randomize_hosts and len(targets) > 1:
         args.append("--randomize-hosts")
     if options.scan_type != "ping":
-        if options.service_version:
+        script = SCRIPT_SETS.get(options.scripts)
+        if options.service_version or (script and any(n in script for n in _NEEDS_VERSION)):
+            if not options.service_version:
+                warnings.append("O script vulners precisa da deteção de versões; foi ligado o -sV.")
             args.append("-sV")
         if options.os_detection:
             if raw_ok("deteção de SO (-O)"):
                 args.append("-O")
-        script = SCRIPT_SETS.get(options.scripts)
         if script:
             args.append(f"--script={script}")
         if options.source_port:
@@ -439,6 +476,7 @@ def _parse_nmap_xml(path: Path) -> dict[str, Any]:
                 continue
             svc = p.find("service")
             scripts = [{"id": s.get("id"), "output": (s.get("output") or "")[:500]} for s in p.findall("script")]
+            vulners = _parse_vulners_script(p.find("script[@id='vulners']"))
             ports.append({
                 "port": int(p.get("portid")), "protocol": p.get("protocol"), "state": state.get("state"),
                 "reason": state.get("reason"),
@@ -447,6 +485,8 @@ def _parse_nmap_xml(path: Path) -> dict[str, Any]:
                 "version": svc.get("version") if svc is not None else None,
                 "extra_info": svc.get("extrainfo") if svc is not None else None,
                 "scripts": scripts,
+                "cpe": [c.text for c in p.findall("service/cpe") if c.text],
+                **({"vulners": vulners} if vulners else {}),
             })
         os_guesses = [{"name": m.get("name"), "accuracy": m.get("accuracy")}
                       for m in h.findall("os/osmatch")][:3]
@@ -455,26 +495,100 @@ def _parse_nmap_xml(path: Path) -> dict[str, Any]:
     return {"hosts": hosts}
 
 
+def _parse_vulners_script(el: ET.Element | None) -> list[dict[str, Any]]:
+    """Lê a saída estruturada do script vulners: uma tabela por CPE, com {id, type, cvss, is_exploit}.
+
+    Se o XML não tiver as tabelas (versões antigas do script), recorre à saída em texto, que tem o formato
+    "CVE-2023-38408 <tab> 9.8 <tab> https://vulners.com/cve/CVE-2023-38408 <tab> *EXPLOIT*".
+    """
+    if el is None:
+        return []
+    out: list[dict[str, Any]] = []
+    for cpe_table in el.findall("table"):
+        cpe = cpe_table.get("key") or ""
+        for row in cpe_table.findall("table"):
+            elems = {e.get("key"): (e.text or "").strip() for e in row.findall("elem")}
+            if not elems.get("id"):
+                continue
+            out.append(_vulners_entry(elems["id"], elems.get("type") or "", elems.get("cvss"),
+                                      elems.get("is_exploit", "").lower() == "true", cpe))
+    if out:
+        return out
+    cpe = ""
+    for line in (el.get("output") or "").splitlines():
+        line = line.strip()
+        if line.endswith(":") and " " not in line:
+            cpe = line[:-1]
+            continue
+        m = re.match(r"(\S+)\s+([\d.]*)\s*https?://vulners\.com/([^/\s]+)/\S+(\s+\*EXPLOIT\*)?", line)
+        if m:
+            out.append(_vulners_entry(m.group(1), m.group(3), m.group(2), bool(m.group(4)), cpe))
+    return out
+
+
+def _vulners_entry(vid: str, vtype: str, cvss: str | None, is_exploit: bool, cpe: str) -> dict[str, Any]:
+    try:
+        score = float(cvss) if cvss not in (None, "") else None
+    except ValueError:
+        score = None
+    vtype = vtype or ("cve" if vid.upper().startswith("CVE-") else "")
+    return {"id": vid, "type": vtype, "cvss": score, "is_exploit": is_exploit, "cpe": cpe,
+            "url": f"https://vulners.com/{vtype}/{vid}" if vtype else f"https://vulners.com/search?query={vid}"}
+
+
+def describe_nmap(args: list[str], targets: list[str]) -> str:
+    """2-3 frases simples sobre o que um comando nmap faz (para o topo do ficheiro de output)."""
+    ports = ("todas as portas" if "-p-" in args else
+             f"as {args[args.index('--top-ports') + 1]} portas mais comuns" if "--top-ports" in args else
+             f"{len(args[args.index('-p') + 1].split(','))} portas escolhidas" if "-p" in args else "as portas por omissão")
+    proto = "UDP" if "-sU" in args else "TCP"
+    timing = next((a[1:] for a in args if re.fullmatch(r"-T[0-5]", a)), "T3")
+    delay = args[args.index("--scan-delay") + 1] if "--scan-delay" in args else None
+    pace = (f"modo conservador (perfil {timing}, {delay} entre sondas, uma de cada vez)" if delay else
+            f"perfil de tempo {timing}" + (" (rajada: sondas de seguida)" if timing in ("T4", "T5") else ""))
+    out = [f"Varrimento de portas {proto} com o nmap a {', '.join(targets)}: testou {ports}, em {pace}."]
+    extras = []
+    if "-sV" in args:
+        extras.append("identificou produto e versão dos serviços abertos (-sV)")
+    if any("vulners" in a for a in args):
+        extras.append("o script vulners procurou CVE e exploits conhecidos dessas versões (sem atacar o alvo)")
+    if "-O" in args:
+        extras.append("tentou identificar o sistema operativo (-O)")
+    if extras:
+        out.append("Também " + "; ".join(extras) + ".")
+    return " ".join(out)
+
+
 async def _run_nmap_once(path: str, args: list[str], targets: list[str], timeout: float) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="footprint-nmap-") as tmp:
         xml_path = Path(tmp) / "out.xml"
         argv = [path, *args, "-oX", str(xml_path), *targets]
         try:
-            proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE,
-                                                        stderr=asyncio.subprocess.PIPE)
+            proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL,
+                                                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                                                        **_hidden_window_kwargs())
         except OSError as exc:
             raise PortScanError(f"Não foi possível iniciar o nmap: {exc}") from exc
+        timed_out = False
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
-            stderr = b""
-            if not xml_path.exists():
-                raise PortScanError("O nmap excedeu o tempo limite antes de produzir resultados.")
+            stdout, stderr, timed_out = b"", b"", True
+        out_text = (stdout or b"").decode("utf-8", "ignore")
+        err_text = (stderr or b"").decode("utf-8", "ignore").strip()
+        xml_text = xml_path.read_text(encoding="utf-8", errors="ignore") if xml_path.exists() else ""
+        # Output completo do nmap em <pasta de outputs>/command-output/port-scan/ (texto normal, erros e XML).
+        saved = cmdlog.write("port-scan", "nmap", ",".join(targets), ["<XML no fim deste ficheiro>" if a == str(xml_path) else a for a in argv],
+                             out_text + ("\n(o nmap excedeu o tempo limite e foi terminado)" if timed_out else ""),
+                             {"Erros/avisos do nmap (stderr)": err_text, "Resultado em XML (-oX)": xml_text},
+                             description=describe_nmap(args, targets))
+        if timed_out and not xml_text:
+            raise PortScanError("O nmap excedeu o tempo limite antes de produzir resultados.")
         parsed = _parse_nmap_xml(xml_path) if xml_path.exists() else {"hosts": []}
         parsed["command"] = argv
-        err_text = (stderr or b"").decode("utf-8", "ignore").strip()
+        parsed["output_files"] = [saved] if saved else []
         if proc.returncode not in (0, None) and not parsed["hosts"]:
             raise PortScanError(f"O nmap terminou com erro ({proc.returncode}): {err_text[:400] or 'sem detalhe'}")
         if err_text:
@@ -514,6 +628,7 @@ async def run_nmap(options: PortScanOptions, targets: list[str], timeout: float 
     all_hosts: list[dict[str, Any]] = []
     warnings: list[str] = []
     commands: list[list[str]] = []
+    output_files: list[str] = []
     for proto in chosen:
         sub_options = options
         if proto == "udp" and options.preset != "udp-comuns" and options.protocol != "udp":
@@ -525,9 +640,11 @@ async def run_nmap(options: PortScanOptions, targets: list[str], timeout: float 
         parsed = await _run_nmap_once(path, built["args"], targets, timeout / len(chosen))
         all_hosts = _merge_hosts(all_hosts, parsed["hosts"])
         commands.append(parsed["command"])
+        output_files += parsed.get("output_files", [])
         if parsed.get("stderr"):
             warnings.append(f"nmap (aviso): {parsed['stderr'][:300]}")
-    return {"engine": "nmap", "hosts": all_hosts, "warnings": warnings, "commands": commands}
+    return {"engine": "nmap", "hosts": all_hosts, "warnings": warnings, "commands": commands,
+            "output_files": output_files}
 
 
 def _udp_variant(options: PortScanOptions) -> PortScanOptions:
@@ -613,8 +730,20 @@ async def run_connect_scan(options: PortScanOptions, targets: list[str], timeout
             await asyncio.wait_for(asyncio.gather(*(one(p) for p in ports[i:i + batch])), timeout=timeout)
         hosts.append({"ip": ip, "mac": None, "status": "up" if open_ports else "sem portas abertas (ou em falta)",
                       "ports": sorted(open_ports, key=lambda x: x["port"]), "os_guesses": []})
+    lines = []
+    for h in hosts:
+        lines.append(f"{h['ip']} ({h['status']})")
+        for p in h["ports"]:
+            extra = " ".join(x for x in (p.get("product"), p.get("version"), p.get("extra_info")) if x)
+            lines.append(f"  {p['port']}/tcp aberta  {p.get('service') or '?'}  {extra}".rstrip())
+    saved = cmdlog.write("port-scan", "scanner-interno", ",".join(targets),
+                         f"(scanner TCP connect interno, sem nmap) {len(ports)} portas por alvo, modo {mode_label(options.mode)}",
+                         "\n".join(lines), {"Avisos": "\n".join(warnings)},
+                         description=f"Varrimento de portas TCP sem nmap (scanner interno da aplicação, ligação TCP completa) a "
+                                     f"{', '.join(targets)}: testou {len(ports)} portas por alvo e leu o banner das abertas "
+                                     f"para tentar identificar o serviço. Não deteta versões com a precisão do nmap nem faz UDP.")
     return {"engine": "interno", "hosts": hosts, "warnings": warnings,
-            "commands": [["(scanner interno em Python, sem nmap)"]]}
+            "commands": [["(scanner interno em Python, sem nmap)"]], "output_files": [saved] if saved else []}
 
 
 def _wants_raw_feature(options: PortScanOptions, feature: str) -> bool:
@@ -629,15 +758,22 @@ def _wants_raw_feature(options: PortScanOptions, feature: str) -> bool:
 async def scan_ips(raw_targets: list[str], options: PortScanOptions, timeout: float = DEFAULT_OVERALL_TIMEOUT,
                    progress=None) -> dict[str, Any]:
     """Resolve os alvos e corre o varrimento (nmap, ou o scanner interno se não houver nmap)."""
-    targets, target_warnings = await normalize_targets(
-        list(options.extra_ips) + [t for t in raw_targets if t not in options.exclude_ips], options.max_targets)
+    requested = list(options.extra_ips) + [t for t in raw_targets if t not in options.exclude_ips]
+    targets, target_warnings = await normalize_targets(requested, options.max_targets)
     targets = [t for t in targets if t not in options.exclude_ips]
+    ip_file = cmdlog.write("ip-discovery", "resolucao-alvos", ",".join(targets) or "sem-alvos", None,
+                           "Pedidos: " + ", ".join(requested) + "\nA analisar: " + (", ".join(targets) or "nenhum")
+                           + "\nExcluídos: " + (", ".join(options.exclude_ips) or "nenhum"),
+                           {"Avisos": "\n".join(target_warnings)},
+                           description="Preparação do varrimento de portas: juntou os alvos pedidos (IPs encontrados e "
+                                       "IPs extra), resolveu os nomes para IP e retirou os excluídos e o que passava do "
+                                       "limite de alvos.")
     if not targets:
         raise PortScanError("Sem IPs válidos para analisar (depois de aplicar exclusões).")
 
     engine = "nmap" if nmap_path() else "interno"
     if progress:
-        progress(f"ports: a analisar {', '.join(targets)} (modo {options.mode}, motor {engine})")
+        progress(f"ports: a analisar {', '.join(targets)} (modo {mode_label(options.mode)}, motor {engine})")
     if engine == "nmap":
         result = await run_nmap(options, targets, timeout)
     else:
@@ -648,8 +784,22 @@ async def scan_ips(raw_targets: list[str], options: PortScanOptions, timeout: fl
         else:
             result = await run_connect_scan(options, targets, timeout, progress)
     result["warnings"] = target_warnings + result["warnings"]
+    if options.vuln_lookup and any(p.get("vulners") for h in result.get("hosts", []) for p in h.get("ports", [])):
+        from . import vuln_intel
+        try:
+            vulns = await vuln_intel.analyze(result, progress)
+            if vulns:
+                result["vulns"] = vulns
+        except Exception as exc:  # o enriquecimento nunca deita abaixo o varrimento
+            result["warnings"].append(f"Não foi possível priorizar os CVE: {type(exc).__name__}: {exc}")
+    elif options.scripts.startswith("vulners") and engine != "nmap":
+        result["warnings"].append("O script vulners precisa do nmap; sem ele não há lista de CVE.")
     result["targets"] = targets
     result["options"] = asdict(options)
+    if result.get("vulns", {}).get("output_file"):
+        result.setdefault("output_files", []).append(result["vulns"]["output_file"])
+    if ip_file:
+        result.setdefault("output_files", []).insert(0, ip_file)
     return result
 
 

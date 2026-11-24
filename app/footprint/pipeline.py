@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 from . import storage
 from .config import MODULES, PRESETS, PortScanOptions, ScanConfig
-from .engine.port_scan import PortScanError, diff_scans, scan_ips
+from .engine.port_scan import PortScanError, diff_scans, mode_label, scan_ips
 from .engine.scan import run_scan
 from .reports.builder import generate_reports
 from .reports.mailer import MailError, send_report
@@ -134,7 +134,7 @@ class JobManager:
 
     def start_port_scan(self, targets: list[str], options: PortScanOptions, source_scan_id: str | None = None) -> str:
         job_id = uuid.uuid4().hex[:8]
-        job = {"id": job_id, "status": "a correr", "targets": targets, "flow": f"análise de IP ({options.mode})",
+        job = {"id": job_id, "status": "a correr", "targets": targets, "flow": f"análise de IP ({mode_label(options.mode)})",
                "started_at": datetime.now().isoformat(timespec="seconds"), "progress": {}, "log": [],
                "scan_id": None, "portscan_id": None, "error": None, "schedule": None}
         with self._lock:

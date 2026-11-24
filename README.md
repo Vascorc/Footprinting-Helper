@@ -87,10 +87,11 @@ footprint web                                      # interface no browser, para 
 footprint history | report ID --formats pdf,md | flows
 footprint email mensagem.eml
 
-footprint ports 203.0.113.10                       # análise de IP: portas conhecidas, modo furtivo
+footprint ports 203.0.113.10                       # análise de IP: portas conhecidas, modo conservador
 footprint ports 203.0.113.10 --mode rajada         # nmap básico e rápido (top 1000 portas)
 footprint ports --from-result 20260101-120000 -y   # usa os IPs de uma análise guardada, sem perguntar
 footprint ports 203.0.113.10 --dry-run             # só mostra o comando nmap, não executa nada
+footprint ports 203.0.113.10 --scripts vulners -y  # CVE e exploits públicos das versões, priorizados
 ```
 
 `footprint -h` e `footprint COMANDO -h` mostram todas as opções.
@@ -116,7 +117,41 @@ computador; em alternativa, defina a variável de ambiente `FOOTPRINT_SMTP_PASSW
 | `crawler` | Percorre o site respeitando o `robots.txt`, opcionalmente com renderização de JavaScript, recolhe contactos e lê os metadados de PDF, DOCX, XLSX, PPTX e ODT (autor, software, empresa, utilizadores em caminhos). |
 | `dns` | Registos A, AAAA, MX, NS, TXT, SOA, CAA e CNAME, avaliação de SPF e DMARC, teste de transferência de zona (AXFR) em cada servidor de nomes, serviços revelados por registos TXT e subdomínios em Certificate Transparency (crt.sh). |
 | `active` | `robots.txt`, `sitemap.xml`, `humans.txt`, `security.txt` e a assinatura da página 404. |
-| `ports` | **Análise de IP** (opcional, mais intrusiva — pede confirmação de autorização): varrimento de portas aos IPs do `http`/`dns`, com nmap (ou um scanner interno se não houver nmap). Dois modos: **furtivo** (por omissão) só as portas de serviços conhecidos, com intervalos para não disparar alarmes de IDS/IPS; **rajada**, um nmap básico e rápido (top 1000 portas por omissão). Presets de portas (conhecidas, top 100/1000, web, bases de dados, administração remota, correio, todas, UDP comuns) ou uma lista própria; tipo de varrimento (automático/connect/SYN/UDP/ping), deteção de versão e de SO, scripts NSE seguros. Para exercícios de red/blue team: MAC e IP de origem falsificados, decoys e fragmentação de pacotes — só funcionam com o nmap e privilégios de administrador/root, e ficam avisadas e ignoradas sem isso. Mostra o comando nmap exato antes de correr, compara com o varrimento anterior aos mesmos IPs (portas que abriram/fecharam) e guarda um histórico próprio (`data/portscans`). Usa-se dentro de um fluxo (ex.: `infra-portas`) ou à parte, com `footprint ports` ou o botão "Analisar IPs…". |
+| `ports` | **Análise de IP** (opcional, mais intrusiva — pede confirmação de autorização): varrimento de portas aos IPs do `http`/`dns`, com nmap (ou um scanner interno se não houver nmap). Dois modos: **conservador** (por omissão) só as portas de serviços conhecidos, com intervalos para não disparar alarmes de IDS/IPS; **rajada**, um nmap básico e rápido (top 1000 portas por omissão). Presets de portas (conhecidas, top 100/1000, web, bases de dados, administração remota, correio, todas, UDP comuns) ou uma lista própria; tipo de varrimento (automático/connect/SYN/UDP/ping), deteção de versão e de SO, scripts NSE seguros. Para exercícios de red/blue team: MAC e IP de origem falsificados, decoys e fragmentação de pacotes — só funcionam com o nmap e privilégios de administrador/root, e ficam avisadas e ignoradas sem isso. Mostra o comando nmap exato antes de correr, compara com o varrimento anterior aos mesmos IPs (portas que abriram/fecharam) e guarda um histórico próprio (`data/portscans`). Usa-se dentro de um fluxo (ex.: `infra-portas`) ou à parte, com `footprint ports` ou o botão "Analisar IPs…". |
+
+### Vulnerabilidades (CVE) e prioridade de correção
+
+Com o script NSE **vulners** (`--scripts vulners`, ou "Vulnerabilidades" no menu Scripts; já ligado nos fluxos
+`infra-portas`), o nmap cruza o produto/versão de cada serviço (`-sV`, ligado automaticamente) com a base
+vulners.com e devolve os CVE e os exploits públicos conhecidos. A aplicação enriquece cada CVE com fontes
+gratuitas e ordena-os do mais fácil/provável de explorar para o menos:
+
+| Fonte | O que dá | Chave |
+|---|---|---|
+| EPSS (FIRST.org) | probabilidade de exploração nos próximos 30 dias | não |
+| CISA KEV | se já é explorado ativamente, ação de correção e prazo | não (cache de 24 h em `data/cache`) |
+| NVD (NIST) | CVSS, facilidade (vetor/exploitability), SSVC, ligações "Exploit" e "Patch" | opcional: `FOOTPRINT_NVD_API_KEY` (sem chave só os 10 CVE mais prioritários, ~6 s cada) |
+| cvedetails.com | indicadores de exploit/EPSS/KEV da API | obrigatória: `FOOTPRINT_CVEDETAILS_TOKEN` (sem token só a ligação) |
+
+Prioridades: **P1** explorado ativamente (KEV/SSVC), ou exploit público/EPSS ≥ 50% com CVSS ≥ 9; **P2** exploit
+público, EPSS ≥ 10% ou CVSS ≥ 9 explorável pela rede sem autenticação; **P3** CVSS ≥ 7 ou EPSS ≥ 1%; **P4** o resto.
+O relatório (secção "Vulnerabilidades") e o resumo mostram as ligações para NVD, cvedetails, vulners, EUVD
+(ENISA), referências de exploits/PoC e correções do fabricante, e um plano de remediação por ordem de prioridade.
+O token do cvedetails.com e a chave da NVD preenchem-se em **Definições** (com a ligação e os passos para obter o
+token); enquanto o token faltar, a aplicação lembra-o ao arrancar, com a opção "Não mostrar novamente".
+O **risco** de cada CVE está na escala do CVSS (0 a 10): parte do CVSS base e sobe com EPSS, CISA KEV e exploit público.
+A correspondência é feita pela versão anunciada: pode haver falsos positivos (backports das distribuições). Esse
+aviso aparece ao descarregar um relatório com CVE (também com "Não mostrar novamente").
+O script vulners não corre exploits nem manda nada de novo ao alvo: só envia o produto/versão ao vulners.com.
+`--no-vuln-lookup` desliga as consultas externas.
+
+### Outputs dos comandos
+
+O output de cada comando/ferramenta fica guardado em texto, um ficheiro por comando, numa pasta por fase:
+`<pasta escolhida em Definições>/command-output/<fase>/<data-hora>_<ferramenta>_<alvo>.txt`. Fases:
+`ip-discovery` (IPs encontrados e de onde vieram), `dns` (registos, SPF/DMARC, AXFR, subdomínios), `port-scan`
+(output normal do nmap, avisos e XML, ou o scanner interno) e `vuln-lookup` (CVE, exploits e correções).
+Sem pasta escolhida, usa a pasta de dados da aplicação.
 
 A análise de e-mail mostra remetente, Return-Path, IP de origem, percurso `Received` com atrasos,
 SPF, DKIM e DMARC, software de envio, pixels de abertura, links de redirecionamento e serviços de

@@ -89,9 +89,9 @@ async def active_checks(client: httpx.AsyncClient, base_url: str) -> dict[str, A
     if not has_security:
         findings.append({"severity": "baixa", "text": "Sem security.txt: quem encontra uma falha não sabe a quem a reportar."})
     if files["robots.txt"].get("sensitive_paths"):
-        findings.append({"severity": "media", "text": "O robots.txt lista caminhos sensíveis: " +
+        findings.append({"severity": "baixa", "text": "O robots.txt lista caminhos sensíveis (dá pistas a quem procura): " +
                          ", ".join(files["robots.txt"]["sensitive_paths"][:8])})
     if error_page.get("version"):
-        findings.append({"severity": "media", "text": f"A página de erro revela {error_page['signature']} {error_page['version']}."})
+        findings.append({"severity": "baixa", "text": f"A página de erro revela {error_page['signature']} {error_page['version']}."})
     return {"files": files, "error_page": error_page, "has_security_txt": has_security, "findings": findings,
             "_error_pages": error_pages}
