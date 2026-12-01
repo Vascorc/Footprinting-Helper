@@ -13,38 +13,53 @@ organiza os testes num fluxo configurável, automatiza-os e repete-os em rotinas
 
 ## Instalação
 
-Precisa de Python 3.10 ou superior. Não é preciso abrir nenhuma consola: o instalador é uma janela
-com o progresso, e no fim cria o atalho do Footprinting Helper no ambiente de trabalho e no menu Iniciar.
+Precisa de Python 3.10 ou superior. Tudo o que é preciso para instalar está na pasta `dist/`:
 
-**Windows:** duplo clique em `Instalar Footprinting Helper` (ou em `scripts/build.bat`; `scripts/Instalar-Footprint.vbs`, que faz o mesmo e não deixa
-aparecer nenhuma janela preta). Se o Python não estiver instalado, é indicado onde o obter; na
-instalação do Python marque *Add python.exe to PATH* e *py launcher*.
+| | Windows | Linux e macOS |
+|---|---|---|
+| Instalar (ou reparar) | `dist/install.bat` | `dist/install.sh` |
+| Desinstalar | `dist/uninstall.bat` | `dist/uninstall.sh` |
+| Linha de comandos | `dist/footprint.bat` | `dist/footprint.sh` |
 
-**Linux e macOS:** `scripts/build.sh`. Abre a mesma janela; sem ambiente gráfico
-(por exemplo num servidor) instala em modo texto. Em Linux o Tk vem separado do Python
-(`sudo apt install python3-tk`).
+**Windows:** duplo clique em `dist/install.bat`. Abre-se um assistente com o progresso e, no fim, fica
+um atalho do Footprinting Helper no ambiente de trabalho e no menu Iniciar. Se o Python não estiver
+instalado, abre-se a página de transferência; na instalação do Python marque *Add python.exe to PATH* e
+*py launcher*.
 
-Opções (aceites por `scripts/build.sh` e `scripts/build.bat`, por exemplo `scripts/build.bat --js`): `--js` instala o Playwright para o
-crawler renderizar JavaScript, `--no-nmap` não tenta instalar o nmap (usado pela Análise de IP; sem ele essa
-análise usa um scanner TCP interno, mais limitado), `--no-tests` salta os testes finais, `--cli` força o modo
-texto, `--auto` instala sem esperar pelo botão.
+**Linux e macOS:** `dist/install.sh` num terminal. Abre o mesmo assistente; sem ambiente gráfico (por
+exemplo num servidor) instala em modo texto. Em Linux o Tk vem separado do Python
+(`sudo apt install python3-tk`). No fim fica um atalho no menu de aplicações (Linux) ou em
+`~/Applications` (macOS).
 
-O instalador tenta instalar o nmap automaticamente (winget no Windows — já traz o Npcap embutido; Homebrew no
-macOS; o gestor de pacotes da distribuição em Linux); se não conseguir, diz o comando a correr à mão e a
-aplicação continua a funcionar sem ele. Nunca é um erro fatal da instalação. Se, mesmo com o nmap instalado,
-as opções de SYN/deteção de SO/MAC-IP falsificados não funcionarem no Windows, instale o Npcap à parte em
-https://npcap.com/#download (não existe como pacote no winget).
+Opções do instalador (ex.: `dist/install.bat --js`): `--js` instala o Playwright para o crawler
+renderizar JavaScript, `--no-nmap` não tenta instalar o nmap, `--no-tests` salta os testes finais,
+`--cli` força o modo texto, `--auto` instala sem esperar pelo botão.
 
-O instalador cria `app/.venv`, instala as dependências, regista a aplicação e verifica que tudo
-importa e que os testes passam. Voltar a corrê-lo repara uma instalação estragada.
+O instalador cria `app/.venv`, instala a aplicação e as dependências (a lista está só em
+`app/pyproject.toml`), cria os atalhos e verifica que tudo importa e que os testes passam. Voltar a
+corrê-lo repara uma instalação estragada.
 
-**Desinstalar:** duplo clique em `Desinstalar Footprinting Helper` (ou `python app/installer/uninstall.pyw`; `--cli --yes` em modo texto).
-Remove o `.venv`, os atalhos e **todos os dados do utilizador** (`app/data`: definições, palavra-passe do e-mail, rotinas, resultados e relatórios), para nada passar por engano de um computador para outro; o código fica. Só `--keep-data` (linha de comandos) mantém os dados. Relatórios que guardou fora de `app/data` não são tocados.
+O instalador tenta instalar o nmap automaticamente (winget no Windows, que já traz o Npcap; Homebrew no
+macOS; o gestor de pacotes da distribuição em Linux). Se não conseguir, diz o comando a correr à mão e a
+aplicação continua a funcionar sem ele: a Análise de IP usa então um scanner TCP interno, mais limitado.
+Se, mesmo com o nmap instalado, as opções de SYN/deteção de SO/MAC-IP falsificados não funcionarem no
+Windows, instale o Npcap à parte em https://npcap.com/#download (não existe como pacote no winget).
 
-**À mão:** `cd app`, `python -m venv .venv`, ativar o ambiente e `pip install -e .`.
+**Desinstalar:** `dist/uninstall.bat` ou `dist/uninstall.sh` (`--cli --yes` em modo texto). Remove o
+`.venv`, os atalhos e **todos os dados do utilizador** (`app/data`: definições, palavra-passe do e-mail,
+rotinas, resultados e relatórios), para nada passar por engano de um computador para outro; o código
+fica. Só `--keep-data` mantém os dados. Relatórios que guardou fora de `app/data` não são tocados.
 
-Com o ambiente ativo fica disponível o comando `footprint`. Sem o instalar, `python -m footprint`
-(dentro de `app/`) faz o mesmo depois de `pip install -r ../scripts/requirements.txt`.
+**À mão** (sem o assistente, por exemplo num servidor ou num ambiente que já gere):
+
+```
+cd app
+python -m venv .venv
+.venv\Scripts\activate          # Linux/macOS: source .venv/bin/activate
+pip install -e .                 # com JavaScript no crawler: pip install -e ".[js]" e playwright install chromium
+```
+
+Com o ambiente ativo fica disponível o comando `footprint`.
 
 O logótipo e os ícones saem de `app/footprinting.png`; para os regenerar depois de trocar a imagem:
 `python app/tools/make_icons.py` (precisa de Pillow).
@@ -54,7 +69,7 @@ O logótipo e os ícones saem de `app/footprinting.png`; para os regenerar depoi
 ### Aplicação
 
 ```
-footprint gui            # ou atalho Footprinting Helper, ou scripts/open-gui-interface.bat / .sh
+footprint gui            # ou o atalho Footprinting Helper, ou dist/footprint.bat gui
 ```
 
 Abre a aplicação numa janela própria (Qt). Ao fechar a janela, a aplicação fica na bandeja do
@@ -182,9 +197,9 @@ footprint http://127.0.0.1:8099 -v -oA demo    # noutro
 ## Estrutura
 
 ```
-README.md, Instalar Footprinting Helper.lnk, Desinstalar Footprinting Helper.lnk    atalhos de instalação/desinstalação
-scripts/           build.bat/.sh (instalar), open-gui-interface.bat/.sh (abrir a app), open-in-cmd.bat/.sh (linha de comandos)
-app/
+dist/              instalar, desinstalar e linha de comandos (.bat para Windows, .sh para Linux e macOS)
+  installer/       o assistente de instalação/desinstalação (Tk) e a sua lógica (core.py)
+app/               o projeto Python (pyproject.toml com as dependências)
   footprint/
     engine/        módulos de análise e orquestrador (scan.py); port_scan.py é a Análise de IP (nmap/scanner interno)
     pipeline.py    analisar -> guardar -> relatório -> e-mail; execução em background
@@ -194,7 +209,6 @@ app/
     web/           interface alternativa no browser (FastAPI), para servidores sem ecrã
     assets/        logótipo e ícones
     cli.py         linha de comandos
-  installer/       instalador gráfico (Tk) e a sua lógica
   lab/             site de laboratório
   tests/           validação
   tools/           geração dos ícones
@@ -223,11 +237,11 @@ interface alternativa no browser só aceita ligações de `127.0.0.1` e rejeita 
   `playwright install chromium`) e não foi testada.
 - O crawler fica no host indicado; não segue para subdomínios.
 - Testado em Linux com Python 3.13; em Windows e macOS deve funcionar mas não foi verificado. Isso inclui
-  `scripts/build.bat`, `scripts/Instalar-Footprint.vbs`, os atalhos `.lnk` e a escala em ecrãs de alta resolução. O instalador
+  `dist/install.bat`, os atalhos criados pelo instalador e a escala em ecrãs de alta resolução. O instalador
   gráfico foi testado em Linux (Tk sob Xvfb) até ao fim da instalação.
 - `app/footprinting.png` é uma imagem de banco de imagens com marca de água; antes de distribuir a
   ferramenta troque-a por uma versão licenciada ou original e regenere os ícones.
 - A aplicação de janela foi testada sem ecrã (modo offscreen do Qt); o ícone da bandeja não pôde
   ser testado nesse modo.
 - Em Linux a janela precisa de bibliotecas de sistema (`libegl1`, `libxkbcommon-x11-0`,
-  `libxcb-cursor0`); o `scripts/build.sh` avisa se faltarem.
+  `libxcb-cursor0`); o `dist/install.sh` avisa se faltarem.

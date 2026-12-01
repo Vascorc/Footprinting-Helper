@@ -79,7 +79,7 @@ def summarize(result: dict[str, Any]) -> dict[str, Any]:
     for c in src.get("comments", []):
         for a in c["alerts"]:
             if a["type"] != "Nota de desenvolvimento":
-                add(a["severity"], "Código-fonte", f"Comentário HTML com {a["type"].lower()}: {c['text'][:90]}",
+                add(a["severity"], "Código-fonte", f"Comentário HTML com {a['type'].lower()}: {c['text'][:90]}",
                     "Remover comentários do HTML em produção.")
     for f in src.get("forms", []):
         for issue in f["issues"]:

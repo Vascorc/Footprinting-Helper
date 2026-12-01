@@ -1,6 +1,6 @@
 """Desinstalador do Footprinting Helper.
 
-Duplo clique neste ficheiro (ou em scripts/Desinstalar-Footprint.vbs) abre uma janela de confirmação.
+Abre-se com dist/uninstall.bat (Windows) ou dist/uninstall.sh (Linux e macOS): mostra uma janela de confirmação.
 Remove o ambiente isolado (.venv), os atalhos e TODOS os dados do utilizador (definições, palavras-passe, resultados
 e relatórios), para nada ficar nesta cópia da aplicação; o código fica.
 Opções:  --cli  (modo texto)   --yes  (sem perguntar)   --keep-data  (não apaga os dados)
@@ -14,7 +14,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-BG, CARD, INK, MUTED, ACCENT, BAD, OK = "#0d1117", "#161b22", "#e6edf3", "#8b949e", "#7c83ff", "#f85149", "#3fb950"
+BG, CARD, INK, MUTED, ACCENT, BAD, OK = "#0e1716", "#152120", "#e3ecea", "#8fa3a0", "#4cc2b8", "#ff8a70", "#3fb950"
+ACCENT_INK, ACCENT_HOVER, CARD_HOVER = "#062320", "#6fd3ca", "#1a2826"
 
 
 def run_cli(remove_data: bool) -> int:
@@ -67,8 +68,8 @@ def main() -> int:
 
     def button(parent, text, command, primary=False):
         return tk.Button(parent, text=text, command=command, relief="flat", bd=0, cursor="hand2", font=(font, 11, "bold" if primary else "normal"),
-                         bg=ACCENT if primary else CARD, fg="#ffffff" if primary else INK, activebackground="#969cff" if primary else "#21262d",
-                         activeforeground="#ffffff" if primary else INK, padx=S(22), pady=S(9))
+                         bg=ACCENT if primary else CARD, fg=ACCENT_INK if primary else INK, activebackground=ACCENT_HOVER if primary else CARD_HOVER,
+                         activeforeground=ACCENT_INK if primary else INK, padx=S(22), pady=S(9))
 
     title = label("Desinstalar o Footprinting Helper", 20, True)
     title.pack(anchor="w", padx=pad, pady=(S(32), 6))

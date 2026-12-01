@@ -1,9 +1,10 @@
 @echo off
-rem Linha de comandos do Footprinting Helper. Exemplo: open-in-cmd.bat exemplo.pt -oA relatorio
+rem Linha de comandos do Footprinting Helper.   Ex.: footprint.bat exemplo.pt -oA relatorio
+rem                                                  footprint.bat gui   (abre a aplicacao)
 rem Sem argumentos (duplo clique) abre uma consola ja pronta, onde o comando "footprint" funciona.
 set "APP=%~dp0..\app"
 if not exist "%APP%\.venv\Scripts\python.exe" (
-    echo Corra primeiro o scripts\build.bat.
+    echo O Footprinting Helper ainda nao esta instalado. Corra primeiro dist\install.bat.
     pause
     exit /b 1
 )

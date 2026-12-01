@@ -1,16 +1,16 @@
 @echo off
-rem Instalador do Footprinting Helper. Abre o assistente grafico (sem janela de comandos).
-rem Se preferir que nem esta janela apareca por instantes, use Instalar-Footprint.vbs.
-set "APP=%~dp0..\app"
-cd /d "%APP%"
+rem Instala o Footprinting Helper no Windows: abre o assistente grafico.
+rem Opcoes: --js  --no-nmap  --no-tests  --cli  --auto   (ex.: install.bat --js)
+rem Voltar a correr repara uma instalacao estragada.
+set "HERE=%~dp0"
 where pyw >nul 2>nul
 if not errorlevel 1 (
-    start "" pyw -3 "%APP%\installer\setup.pyw" %*
+    start "" pyw -3 "%HERE%installer\setup.pyw" %*
     exit /b 0
 )
 where pythonw >nul 2>nul
 if not errorlevel 1 (
-    start "" pythonw "%APP%\installer\setup.pyw" %*
+    start "" pythonw "%HERE%installer\setup.pyw" %*
     exit /b 0
 )
 echo Nao encontrei o Python 3.10 ou superior, que o Footprinting Helper precisa.

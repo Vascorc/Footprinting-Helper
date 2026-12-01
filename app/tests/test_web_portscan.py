@@ -42,7 +42,7 @@ def _free_tcp_server() -> tuple[socket.socket, int, threading.Event]:
     return s, port, stop
 
 
-def _wait_job(job_id: str, timeout: float = 15.0) -> dict:
+def _wait_job(job_id: str, timeout: float = 60.0) -> dict:   # o nmap real no Windows demora ~20 s
     end = time.time() + timeout
     while time.time() < end:
         job = next(j for j in CLIENT.get("/api/jobs").json() if j["id"] == job_id)

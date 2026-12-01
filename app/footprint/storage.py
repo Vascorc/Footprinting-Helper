@@ -34,6 +34,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Fontes de vulnerabilidades: chaves opcionais (também por FOOTPRINT_NVD_API_KEY / FOOTPRINT_CVEDETAILS_TOKEN).
     "vuln_intel": {"nvd_api_key": "", "cvedetails_token": "", "nvd_limit": 0},
     "dismissed_notices": [],
+    "authorized_targets": [],  # domínios/IPs para os quais o utilizador já confirmou ter autorização (app de janela)
     "output_dir": "",          # pasta-base dos outputs dos comandos ("" = pasta de dados); ver cmdlog.py   # avisos que o utilizador pediu para não voltar a mostrar
 }
 

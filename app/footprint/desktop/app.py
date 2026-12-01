@@ -7,15 +7,17 @@ import os
 import sys
 import threading
 from dataclasses import asdict
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QEvent, QLockFile, QObject, QSize, Qt, QTime, QTimer, QUrl, Signal
+from PySide6.QtCore import (QEasingCurve, QEvent, QLockFile, QObject, QPoint, QPropertyAnimation, QRectF, QSize, Qt, QTime,
+                            QTimer, QUrl, Signal)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QPainter, QPalette, QPixmap
+from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QIcon, QKeySequence, QPainter,
+                           QPalette, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDateEdit, QDialog,
-                               QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
+                               QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGraphicsDropShadowEffect, QGridLayout, QGroupBox, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
                                QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
                                QStyle, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser,
@@ -67,7 +69,7 @@ def app_icon() -> QIcon:
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
-    p.setBrush(QColor("#4f46e5"))
+    p.setBrush(QColor(THEMES[False]["accent"]))
     p.setPen(Qt.NoPen)
     p.drawRoundedRect(2, 2, 60, 60, 14, 14)
     p.setPen(QColor("white"))
@@ -80,19 +82,57 @@ def app_icon() -> QIcon:
     return QIcon(pm)
 
 
+# Identidade: a "carta de reconhecimento". Azul-petróleo para a estrutura e as ações; as gravidades (vermelho e
+# âmbar) são as únicas cores quentes, para o olho ir direto ao que é preciso corrigir. "Baixa" é ardósia, não verde:
+# continua a ser um achado, não um "está bem". Os mesmos valores estão na interface web e nos relatórios.
 THEMES = {
-    False: {"bg": "#f4f5f9", "card": "#ffffff", "line": "#e4e7ee", "ink": "#111827", "muted": "#6b7280",
-            "accent": "#4f46e5", "hover": "#4338ca", "soft": "#eef0ff", "input": "#ffffff", "row": "#f7f8fc",
-            "side": "#111827", "side_ink": "#aab2c0", "side_sel": "#1f2a3d", "side_hover": "#18212f"},
-    True: {"bg": "#0d1117", "card": "#161b22", "line": "#2a313c", "ink": "#e6edf3", "muted": "#8b949e",
-           "accent": "#7c83ff", "hover": "#969cff", "soft": "#1d2242", "input": "#0d1117", "row": "#1b212b",
-           "side": "#010409", "side_ink": "#8b949e", "side_sel": "#161b22", "side_hover": "#0d1117"},
+    False: {"bg": "#eef2f1", "card": "#ffffff", "line": "#d8e0de", "ink": "#14211f", "muted": "#5d6e6b",
+            "accent": "#0b7a75", "hover": "#086560", "soft": "#e0f0ee", "input": "#ffffff", "row": "#f5f8f7",
+            "accent_ink": "#ffffff",
+            "side": "#12302f", "side_ink": "#a9c2be", "side_sel": "#1c4543", "side_hover": "#173b39"},
+    True: {"bg": "#0e1716", "card": "#152120", "line": "#253634", "ink": "#e3ecea", "muted": "#8fa3a0",
+           "accent": "#4cc2b8", "hover": "#6fd3ca", "soft": "#173331", "input": "#0e1716", "row": "#1a2826",
+           "accent_ink": "#062320",
+           "side": "#0a1312", "side_ink": "#8fa3a0", "side_sel": "#173331", "side_hover": "#122220"},
 }
-BADGE_COLORS = {"alta": ("#fee4e2", "#b42318", "#55160c", "#fda29b"), "media": ("#fef0c7", "#b54708", "#4e1d09", "#fec84b"),
-                "baixa": ("#d1fadf", "#027a48", "#053321", "#6ce9a6"), "info": ("#e0e7ff", "#3538cd", "#1d2242", "#a4bcfd"),
-                "off": ("#eaecf0", "#475467", "#2a313c", "#98a2b3")}
-BADGES = {"Alta": "alta", "Média": "media", "Baixa": "baixa", "Concluída": "baixa", "Ativa": "baixa", "Falhou": "alta",
+SEV_COLORS_BY_THEME = {False: {"alta": "#c2341b", "media": "#a86200", "baixa": "#5f6f86"},
+                       True: {"alta": "#ff8a70", "media": "#f2b54a", "baixa": "#9aa8bd"}}
+SEV_COLORS = dict(SEV_COLORS_BY_THEME[False])   # atualizado por apply_theme()
+THEME = dict(THEMES[False])                       # o tema em uso, também atualizado por apply_theme()
+THEME_PREFS = [("light", "Claro"), ("dark", "Escuro"), ("system", "Sistema")]
+
+
+def theme_pref(settings: dict[str, Any] | None = None) -> str:
+    """A preferência gravada: 'light', 'dark' ou 'system' (seguir o sistema operativo)."""
+    pref = (settings if settings is not None else storage.load_settings()).get("theme", "dark")
+    return pref if pref in ("light", "dark", "system") else "dark"
+
+
+def resolve_dark(pref: str, app: QApplication | None = None) -> bool:
+    if pref != "system":
+        return pref == "dark"
+    app = app or QApplication.instance()
+    try:
+        return app.styleHints().colorScheme() == Qt.ColorScheme.Dark
+    except Exception:                 # Qt sem a API ou plataforma que não informa o esquema
+        return False
+
+
+def icon_font() -> str | None:
+    """A fonte de ícones do Windows, se existir; noutros sistemas os menus ficam só com texto."""
+    families = set(QFontDatabase.families())
+    return next((f for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets") if f in families), None)
+SEV_POINTS = {"alta": 15, "media": 6, "baixa": 2}   # o mesmo peso que engine/scan.py usa na pontuação
+# (fundo claro, texto claro, fundo escuro, texto escuro)
+BADGE_COLORS = {"alta": ("#fbe3dd", "#a82a14", "#4a1a10", "#ff9c85"), "media": ("#fbecd2", "#8a5000", "#43300d", "#f2b54a"),
+                "baixa": ("#e6eaf0", "#46546a", "#262f3b", "#b3bfd1"), "ok": ("#dcefec", "#0a6762", "#14332f", "#7fd8cf"),
+                "info": ("#dcefec", "#0a6762", "#14332f", "#7fd8cf"), "off": ("#e8ecec", "#56635f", "#253634", "#9aaaa6")}
+BADGES = {"Alta": "alta", "Média": "media", "Baixa": "baixa", "Concluída": "ok", "Ativa": "ok", "Falhou": "alta",
           "A correr…": "info", "Em pausa": "off"}
+# Nomes legíveis dos passos (o identificador técnico aparece em segundo plano).
+STEP_NAMES = {"http": "Cabeçalhos HTTP", "tech": "Tecnologias", "source": "Código-fonte", "urls": "URLs e ficheiros",
+              "crawler": "Crawler e documentos", "dns": "DNS", "active": "Ficheiros públicos do servidor",
+              "ports": "Portas (análise de IP)"}
 
 
 def _ui_icons(dark: bool) -> tuple[str, str]:
@@ -102,7 +142,7 @@ def _ui_icons(dark: bool) -> tuple[str, str]:
     folder = DATA_DIR / "ui"
     folder.mkdir(parents=True, exist_ok=True)
     out = []
-    for name, color, points in (("check", "#ffffff", [(7, 16), (13, 22), (25, 9)]),
+    for name, color, points in (("check", THEMES[dark]["accent_ink"], [(7, 16), (13, 22), (25, 9)]),
                                 ("chevron", THEMES[dark]["muted"], [(8, 12), (16, 21), (24, 12)])):
         path = folder / f"{name}-{'dark' if dark else 'light'}.png"
         pm = QPixmap(32, 32)
@@ -124,6 +164,9 @@ def _ui_icons(dark: bool) -> tuple[str, str]:
 def apply_theme(app: QApplication, dark: bool) -> None:
     c = dict(THEMES[dark])
     c["check"], c["chevron"] = _ui_icons(dark)
+    SEV_COLORS.update(SEV_COLORS_BY_THEME[dark])
+    THEME.update(THEMES[dark])
+    c["sev_alta"], c["sev_media"], c["sev_baixa"] = SEV_COLORS["alta"], SEV_COLORS["media"], SEV_COLORS["baixa"]
     app.setStyle("Fusion")
     font = QFont()
     font.setFamilies(["Segoe UI Variable", "Segoe UI", "SF Pro Text", "Inter", "Noto Sans", "Helvetica Neue", "Arial"])
@@ -136,7 +179,7 @@ def apply_theme(app: QApplication, dark: bool) -> None:
                       (QPalette.ToolTipText, "ink"), (QPalette.PlaceholderText, "muted"), (QPalette.Mid, "line"),
                       (QPalette.Light, "card"), (QPalette.Dark, "line")):
         pal.setColor(role, QColor(c[key]))
-    pal.setColor(QPalette.HighlightedText, QColor("#ffffff"))
+    pal.setColor(QPalette.HighlightedText, QColor(c["accent_ink"]))
     for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
         pal.setColor(QPalette.Disabled, role, QColor(c["muted"]))
     app.setPalette(pal)
@@ -157,19 +200,24 @@ QLabel#pageTitle {{ font-size:24px; font-weight:700; }}
 QLabel#pageSub, QLabel#hint {{ color:{muted}; }}
 QFrame#card {{ background:{card}; border:1px solid {line}; border-radius:14px; }}
 QLabel#cardTitle {{ font-size:15px; font-weight:600; }}
-QLabel#statValue {{ font-size:30px; font-weight:700; }}
-QLabel#statLabel {{ color:{muted}; font-size:12px; font-weight:600; }}
+QLabel#scoreValue {{ font-size:44px; font-weight:700; }}
+QLabel#scoreCaption {{ color:{muted}; font-size:13px; }}
+QLabel#groupTitle {{ font-size:13px; font-weight:600; color:{muted}; padding-top:8px; }}
+QLabel#emptyState {{ color:{muted}; padding:18px 4px; }}
 QPushButton {{ background:{card}; color:{ink}; border:1px solid {line}; border-radius:8px; padding:7px 14px; }}
 QPushButton:hover {{ border-color:{accent}; color:{accent}; }}
 QPushButton:pressed {{ background:{soft}; }}
 QPushButton:disabled {{ color:{muted}; border-color:{line}; }}
-QPushButton#primary {{ background:{accent}; color:#ffffff; border:0; font-weight:600; padding:9px 20px; }}
-QPushButton#primary:hover {{ background:{hover}; color:#ffffff; }}
-QPushButton#danger:hover {{ border-color:#d92d20; color:#d92d20; }}
+QPushButton#primary {{ background:{accent}; color:{accent_ink}; border:0; font-weight:600; padding:9px 20px; }}
+QPushButton#primary:hover {{ background:{hover}; color:{accent_ink}; }}
+QPushButton#primary:disabled {{ background:{line}; color:{muted}; }}
+QPushButton#danger:hover {{ border-color:{sev_alta}; color:{sev_alta}; }}
 QPushButton#pill {{ border-radius:14px; min-height:18px; padding:5px 14px; background:{input}; }}
-QPushButton#pill:checked {{ background:{accent}; border-color:{accent}; color:#ffffff; font-weight:600; }}
+QPushButton#pill:checked {{ background:{accent}; border-color:{accent}; color:{accent_ink}; font-weight:600; }}
 QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QTimeEdit, QDateEdit {{ background:{input}; color:{ink}; border:1px solid {line};
-    border-radius:8px; padding:7px 9px; selection-background-color:{accent}; selection-color:#ffffff; }}
+    border-radius:8px; padding:7px 9px; selection-background-color:{accent}; selection-color:{accent_ink}; }}
+QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{ background:{row}; color:{muted}; }}
+QCheckBox:disabled {{ color:{muted}; }}
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus, QTimeEdit:focus, QDateEdit:focus {{ border:1px solid {accent}; }}
 QComboBox::drop-down, QDateEdit::drop-down {{ border:0; width:30px; }}
 QComboBox::down-arrow, QDateEdit::down-arrow {{ image:url({chevron}); width:14px; height:14px; }}
@@ -185,7 +233,7 @@ QTableWidget {{ background:transparent; border:0; gridline-color:transparent; ou
 QTableWidget::item {{ padding:6px 8px; border-bottom:1px solid {line}; color:{ink}; }}
 QTableWidget::item:selected {{ background:{soft}; color:{ink}; }}
 QHeaderView {{ background:transparent; }}
-QHeaderView::section {{ background:transparent; color:{muted}; border:0; border-bottom:1px solid {line}; padding:8px; font-size:11.5px; font-weight:600; }}
+QHeaderView::section {{ background:transparent; color:{muted}; border:0; border-bottom:1px solid {line}; padding:8px; font-size:12.5px; font-weight:600; }}
 QTableCornerButton::section {{ background:transparent; border:0; }}
 QListWidget {{ background:transparent; border:0; outline:0; }}
 QListWidget::item {{ padding:10px 10px; border-radius:8px; color:{ink}; }}
@@ -208,6 +256,66 @@ QMessageBox, QInputDialog, QDialog {{ background:{card}; }}
 QMenu {{ background:{card}; color:{ink}; border:1px solid {line}; padding:4px; }}
 QMenu::item {{ padding:6px 18px; border-radius:6px; }}
 QMenu::item:selected {{ background:{soft}; }}
+QPushButton#accountBtn {{ text-align:left; padding:0; border:0; border-radius:10px; background:transparent; min-height:52px; }}
+QPushButton#accountBtn:hover, QPushButton#accountBtn:checked {{ background:{side_hover}; border:0; }}
+QPushButton#accountBtn:focus {{ background:{side_sel}; }}
+QLabel#avatar {{ background:{accent}; color:{accent_ink}; border-radius:16px; font-weight:700; font-size:14px; }}
+QLabel#accountName {{ color:#ffffff; font-weight:600; font-size:13px; }}
+QLabel#accountSub {{ color:{side_ink}; font-size:11px; }}
+QLabel#accountChevron {{ color:{side_ink}; font-size:12px; }}
+QFrame#accountMenu {{ background:{card}; border:1px solid {line}; border-radius:12px; }}
+QLabel#menuHeadStrong {{ color:{ink}; font-weight:600; font-size:13px; }}
+QLabel#menuHead {{ color:{muted}; font-size:12px; }}
+QPushButton#menuItem {{ text-align:left; padding:0; border:0; border-radius:8px; background:transparent; min-height:34px; }}
+QPushButton#menuItem:hover, QPushButton#menuItem:focus {{ background:{soft}; border:0; }}
+QLabel#menuIcon {{ color:{muted}; font-size:14px; }}
+QLabel#menuText {{ color:{ink}; font-size:13.5px; }}
+QLabel#menuKey {{ color:{muted}; font-size:12px; }}
+QFrame#menuSep {{ background:{line}; border:0; }}
+QFrame#segment {{ background:{row}; border:1px solid {line}; border-radius:9px; }}
+QPushButton#segBtn {{ border:0; border-radius:7px; padding:4px 10px; background:transparent; color:{muted}; font-size:12.5px; }}
+QPushButton#segBtn:hover {{ color:{ink}; border:0; }}
+QPushButton#segBtn:checked {{ background:{card}; color:{ink}; font-weight:600; }}
+QLabel#homeHello {{ color:{muted}; font-size:15px; }}
+QLabel#homeAsk {{ font-size:30px; font-weight:700; }}
+QLineEdit#homeTarget {{ font-size:16px; padding:10px 14px; border-radius:10px; }}
+QFrame#homeRow {{ background:transparent; border:0; border-bottom:1px solid {line}; border-radius:0; }}
+QFrame#homeRow:hover, QFrame#homeRow:focus {{ background:{row}; }}
+QLabel#rowTitle {{ font-weight:600; font-size:14px; }}
+QLabel#rowMeta {{ color:{muted}; font-size:12.5px; }}
+QLabel#score_alta {{ color:{sev_alta}; font-weight:700; font-size:15px; }}
+QLabel#score_media {{ color:{sev_media}; font-weight:700; font-size:15px; }}
+QLabel#score_baixa {{ color:{sev_baixa}; font-weight:700; font-size:15px; }}
+QPushButton#link {{ border:0; background:transparent; color:{accent}; padding:2px 0; text-align:left; }}
+QPushButton#link:hover {{ color:{hover}; text-decoration:underline; border:0; }}
+QDialog#settingsDialog {{ background:{bg}; }}
+QListWidget#settingsNav {{ background:{card}; border:0; border-right:1px solid {line}; padding:14px 8px; }}
+QListWidget#settingsNav::item {{ padding:9px 12px; margin:1px 0; }}
+QListWidget#settingsNav::item:selected {{ background:{soft}; color:{ink}; font-weight:600; }}
+QLabel#dialogTitle {{ font-size:20px; font-weight:700; }}
+QFrame#dialogFoot {{ background:{card}; border:0; border-top:1px solid {line}; }}
+QPushButton#themeCard {{ background:{card}; border:2px solid {line}; border-radius:12px; padding:0; }}
+QPushButton#themeCard:hover {{ border-color:{muted}; color:{ink}; }}
+QPushButton#themeCard:checked {{ border-color:{accent}; }}
+QPushButton#optionCard {{ background:{card}; border:2px solid {line}; border-radius:12px; padding:0; text-align:left; }}
+QPushButton#optionCard:hover {{ border-color:{muted}; color:{ink}; }}
+QPushButton#optionCard:checked {{ border-color:{accent}; background:{soft}; }}
+QPushButton#optionCard:focus {{ border-color:{accent}; }}
+QLabel#optTitle {{ font-size:14px; font-weight:600; color:{ink}; }}
+QLabel#optDesc {{ font-size:12.5px; color:{muted}; }}
+QLabel#optSteps {{ font-size:12px; color:{ink}; }}
+QLabel#tagWarn {{ font-size:12px; font-weight:600; color:{sev_media}; }}
+QLabel#tagCalm {{ font-size:12px; color:{muted}; }}
+QPushButton#disclosure {{ border:0; background:transparent; text-align:left; font-weight:600; color:{ink}; padding:6px 0; }}
+QPushButton#disclosure:hover {{ color:{accent}; border:0; }}
+QLabel#inlineError {{ color:{sev_alta}; font-size:13px; }}
+QLabel#inlineOk {{ color:{accent}; font-size:13px; }}
+QLabel#authText {{ color:{ink}; }}
+QLabel#detailTitle {{ font-size:15px; font-weight:600; }}
+QLabel#detailHead {{ font-size:12.5px; font-weight:600; color:{muted}; padding-top:6px; }}
+QFrame#detailPane {{ background:{row}; border:1px solid {line}; border-radius:10px; }}
+QFrame#warnbox {{ background:{soft}; border:1px solid {line}; border-radius:10px; }}
+QLabel#resTitle {{ font-size:24px; font-weight:700; }}
 """.format(**c))
 
 
@@ -268,21 +376,22 @@ class Pages(QObject):
         self.buttons: list[QPushButton] = []
         self.titles: list[str] = []
 
-    def addTab(self, widget: QWidget, title: str, subtitle: str = "") -> None:  # noqa: N802
+    def addTab(self, widget: QWidget, title: str, subtitle: str = "", header: bool = True) -> None:  # noqa: N802
         flatten(widget)
         page = QWidget()
         page.setObjectName("content")
         lay = QVBoxLayout(page)
         lay.setContentsMargins(30, 24, 30, 18)
         lay.setSpacing(4)
-        head = QLabel(title)
-        head.setObjectName("pageTitle")
-        lay.addWidget(head)
-        sub = QLabel(subtitle)
-        sub.setObjectName("pageSub")
-        sub.setWordWrap(True)
-        lay.addWidget(sub)
-        lay.addSpacing(12)
+        if header:                    # a página inicial desenha o seu próprio topo
+            head = QLabel(title)
+            head.setObjectName("pageTitle")
+            lay.addWidget(head)
+            sub = QLabel(subtitle)
+            sub.setObjectName("pageSub")
+            sub.setWordWrap(True)
+            lay.addWidget(sub)
+            lay.addSpacing(12)
         lay.addWidget(widget, 1)
         index = self.stack.addWidget(page)
         btn = QPushButton(title)
@@ -308,6 +417,287 @@ class Pages(QObject):
 
     def count(self) -> int:
         return len(self.titles)
+
+
+def _passive(widget: QWidget) -> QWidget:
+    """Rótulos dentro de botões: os cliques passam para o botão."""
+    widget.setAttribute(Qt.WA_TransparentForMouseEvents)
+    return widget
+
+
+def _label(text: str, name: str) -> QLabel:
+    lab = QLabel(text)
+    lab.setObjectName(name)
+    return _passive(lab)
+
+
+class ClickableRow(QFrame):
+    """Linha da página inicial: abre com clique, Enter ou espaço."""
+    clicked = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("homeRow")
+        self.setAttribute(Qt.WA_Hover)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.clicked.emit()
+        else:
+            super().keyPressEvent(event)
+
+
+class AccountButton(QPushButton):
+    """Canto inferior esquerdo: organização + versão; abre o menu das definições."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("accountBtn")
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Definições, tema e sair")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(10)
+        self.avatar = _label("F", "avatar")
+        self.avatar.setFixedSize(32, 32)
+        self.avatar.setAlignment(Qt.AlignCenter)
+        col = QVBoxLayout()
+        col.setSpacing(0)
+        self.name = _label("", "accountName")
+        self.sub = _label(f"v{__version__} · definições", "accountSub")
+        col.addWidget(self.name)
+        col.addWidget(self.sub)
+        icons = icon_font()
+        chevron = _label("" if icons else "▴", "accountChevron")
+        if icons:
+            chevron.setFont(QFont(icons, 9))
+        lay.addWidget(self.avatar)
+        lay.addLayout(col, 1)
+        lay.addWidget(chevron)
+
+    def set_identity(self, organization: str) -> None:
+        org = organization.strip()
+        self.avatar.setText((org or "Footprinting Helper")[0].upper())
+        metrics = QFontMetrics(self.name.font())
+        self.name.setText(metrics.elidedText(org or "Footprinting Helper", Qt.ElideRight, 150))
+        self.setAccessibleName(f"Conta e definições: {org or 'Footprinting Helper'}")
+
+
+class AccountMenu(QWidget):
+    """Menu flutuante por cima do botão de conta: Definições, Tema, Ajuda e Sair. Fecha com Esc ou clique fora."""
+    closed = Signal()
+
+    def __init__(self, window: "MainWindow") -> None:
+        super().__init__(window, Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        self.window_ = window
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_NoMouseReplay)       # o clique que fecha o menu não o volta a abrir
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 14, 14, 14)     # espaço para a sombra
+        self.frame = QFrame()
+        self.frame.setObjectName("accountMenu")
+        self.frame.setFixedWidth(304)
+        self.frame.setFocusPolicy(Qt.StrongFocus)
+        shadow = QGraphicsDropShadowEffect(self.frame)
+        shadow.setBlurRadius(28)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(0, 0, 0, 70))
+        self.frame.setGraphicsEffect(shadow)
+        outer.addWidget(self.frame)
+        lay = QVBoxLayout(self.frame)
+        lay.setContentsMargins(6, 10, 6, 6)
+        lay.setSpacing(1)
+        self.icons = icon_font()
+
+        head = QVBoxLayout()
+        head.setContentsMargins(10, 0, 10, 8)
+        head.setSpacing(1)
+        self.head_name = QLabel()
+        self.head_name.setObjectName("menuHeadStrong")
+        head.addWidget(self.head_name)
+        head.addWidget(_label("Os dados ficam só neste computador.", "menuHead"))
+        lay.addLayout(head)
+        lay.addWidget(self._sep())
+        lay.addWidget(self._item("", "Definições", "Ctrl+,", lambda: self._run(window.open_settings)))
+
+        theme_row = QWidget()
+        tl = QHBoxLayout(theme_row)
+        tl.setContentsMargins(10, 4, 6, 4)
+        tl.setSpacing(10)
+        tl.addWidget(self._icon(""))
+        tl.addWidget(_label("Tema", "menuText"))
+        tl.addStretch(1)
+        segment = QFrame()
+        segment.setObjectName("segment")
+        sl = QHBoxLayout(segment)
+        sl.setContentsMargins(2, 2, 2, 2)
+        sl.setSpacing(2)
+        self.theme_buttons: dict[str, QPushButton] = {}
+        for key, label in THEME_PREFS:
+            b = QPushButton(label)
+            b.setObjectName("segBtn")
+            b.setCheckable(True)
+            b.setAutoExclusive(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip("Seguir o tema do sistema operativo" if key == "system" else f"Tema {label.lower()}")
+            b.clicked.connect(lambda _=False, k=key: window.set_theme(k))
+            sl.addWidget(b)
+            self.theme_buttons[key] = b
+        tl.addWidget(segment)
+        lay.addWidget(theme_row)
+        lay.addWidget(self._item("", "Ajuda", "", lambda: self._run(window.open_help)))
+        lay.addWidget(self._sep())
+        lay.addWidget(self._item("", "Sair", "", lambda: self._run(window.quit)))
+        self.anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self.anim.setDuration(120)
+        self.anim.setEasingCurve(QEasingCurve.OutCubic)
+
+    def _sep(self) -> QFrame:
+        line = QFrame()
+        line.setObjectName("menuSep")
+        line.setFixedHeight(1)
+        wrap = QWidget()
+        wl = QVBoxLayout(wrap)
+        wl.setContentsMargins(4, 5, 4, 5)
+        wl.addWidget(line)
+        return wrap
+
+    def _icon(self, glyph: str) -> QLabel:
+        lab = _label(glyph if self.icons else "", "menuIcon")
+        if self.icons:
+            lab.setFont(QFont(self.icons, 11))
+        lab.setFixedWidth(18 if self.icons else 0)
+        return lab
+
+    def _item(self, glyph: str, text: str, key: str, slot: Callable[[], None]) -> QPushButton:
+        b = QPushButton()
+        b.setObjectName("menuItem")
+        b.setCursor(Qt.PointingHandCursor)
+        b.setAccessibleName(text)
+        lay = QHBoxLayout(b)
+        lay.setContentsMargins(10, 0, 10, 0)
+        lay.setSpacing(10)
+        lay.addWidget(self._icon(glyph))
+        lay.addWidget(_label(text, "menuText"), 1)
+        if key:
+            lay.addWidget(_label(key, "menuKey"))
+        b.clicked.connect(slot)
+        return b
+
+    def _run(self, fn: Callable[[], Any]) -> None:
+        self.close()
+        QTimer.singleShot(0, fn)
+
+    def sync(self, organization: str, pref: str) -> None:
+        self.head_name.setText(organization.strip() or "Footprinting Helper")
+        if pref in self.theme_buttons:
+            self.theme_buttons[pref].setChecked(True)
+
+    def popup_above(self, anchor: QWidget) -> None:
+        self.adjustSize()
+        margin = self.layout().contentsMargins()
+        top_left = anchor.mapToGlobal(QPoint(0, 0))
+        x = top_left.x() - margin.left()
+        y = top_left.y() - self.height() + margin.bottom() - 6
+        screen = anchor.screen().availableGeometry() if anchor.screen() else None
+        if screen is not None:
+            y = max(screen.top(), y)
+        self.move(x, y)
+        animate = QApplication.isEffectEnabled(Qt.UI_AnimateMenu)
+        self.setWindowOpacity(0.0 if animate else 1.0)
+        self.show()
+        self.frame.setFocus()
+        if animate:
+            self.anim.setStartValue(0.0)
+            self.anim.setEndValue(1.0)
+            self.anim.start()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key_Escape:
+            self.close()
+        elif event.key() == Qt.Key_Down:
+            self.focusNextChild()
+        elif event.key() == Qt.Key_Up:
+            self.focusPreviousChild()
+        else:
+            super().keyPressEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        self.closed.emit()
+
+
+class ThemePreview(QWidget):
+    """Miniatura da janela pintada com as cores do tema (None = metade clara, metade escura)."""
+
+    def __init__(self, dark: bool | None) -> None:
+        super().__init__()
+        self.dark = dark
+        self.setFixedSize(156, 92)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+    @staticmethod
+    def _paint(p: QPainter, r: QRectF, c: dict[str, str]) -> None:
+        p.setBrush(QColor(c["bg"]))
+        p.drawRoundedRect(r, 8, 8)
+        side = QRectF(r.left(), r.top(), r.width() * 0.28, r.height())
+        p.setBrush(QColor(c["side"]))
+        p.drawRoundedRect(side, 8, 8)
+        p.drawRect(QRectF(side.right() - 8, side.top(), 8, side.height()))
+        p.setBrush(QColor(c["side_sel"]))
+        p.drawRoundedRect(QRectF(side.left() + 6, side.top() + 22, side.width() - 12, 8), 3, 3)
+        cardr = QRectF(side.right() + 10, r.top() + 14, r.width() - side.width() - 20, r.height() - 28)
+        p.setBrush(QColor(c["card"]))
+        p.setPen(QColor(c["line"]))
+        p.drawRoundedRect(cardr, 6, 6)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(c["ink"]))
+        p.drawRoundedRect(QRectF(cardr.left() + 8, cardr.top() + 10, cardr.width() * 0.55, 6), 3, 3)
+        p.setBrush(QColor(c["muted"]))
+        p.drawRoundedRect(QRectF(cardr.left() + 8, cardr.top() + 22, cardr.width() * 0.75, 4), 2, 2)
+        p.setBrush(QColor(c["accent"]))
+        p.drawRoundedRect(QRectF(cardr.left() + 8, cardr.bottom() - 16, 34, 9), 4, 4)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        from PySide6.QtGui import QPainterPath, QPolygonF
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        if self.dark is None:
+            self._paint(p, r, THEMES[False])
+            clip = QPainterPath()
+            clip.addPolygon(QPolygonF([QPoint(int(r.width() * 0.62), 0), QPoint(int(r.right()) + 1, 0),
+                                       QPoint(int(r.right()) + 1, int(r.bottom()) + 1), QPoint(int(r.width() * 0.38), int(r.bottom()) + 1)]))
+            p.setClipPath(clip)
+            self._paint(p, r, THEMES[True])
+        else:
+            self._paint(p, r, THEMES[self.dark])
+        p.end()
+
+
+class ThemeCard(QPushButton):
+    def __init__(self, key: str, label: str) -> None:
+        super().__init__()
+        self.key = key
+        self.setObjectName("themeCard")
+        self.setCheckable(True)
+        self.setAutoExclusive(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAccessibleName(f"Tema {label.lower()}")
+        self.setFixedSize(176, 136)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 8)
+        lay.setSpacing(8)
+        lay.addWidget(ThemePreview({"light": False, "dark": True}.get(key)), 0, Qt.AlignHCenter)
+        lay.addWidget(_label(label, "menuText"), 0, Qt.AlignHCenter)
 
 
 class WheelGuard(QObject):
@@ -362,7 +752,7 @@ def primary(text: str) -> QPushButton:
 
 def make_table(headers: list[str], stretch: int | list[int] = -1) -> QTableWidget:
     t = QTableWidget(0, len(headers))
-    t.setHorizontalHeaderLabels([h.upper() for h in headers])
+    t.setHorizontalHeaderLabels(headers)
     t.verticalHeader().setVisible(False)
     t.verticalHeader().setMinimumSectionSize(40)
     t.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -385,7 +775,7 @@ def make_table(headers: list[str], stretch: int | list[int] = -1) -> QTableWidge
 def badge(text: str, kind: str) -> tuple[QWidget, int]:
     holder = QWidget()
     lay = QHBoxLayout(holder)
-    lay.setContentsMargins(8, 0, 8, 0)
+    lay.setContentsMargins(8, 5, 8, 0)
     lab = QLabel(text)
     lab.setObjectName(f"badge_{kind}")
     lab.setAlignment(Qt.AlignCenter)
@@ -394,8 +784,71 @@ def badge(text: str, kind: str) -> tuple[QWidget, int]:
     f.setBold(True)
     width = QFontMetrics(f).horizontalAdvance(text) + 24
     lab.setFixedSize(width, 22)
-    lay.addWidget(lab, 0, Qt.AlignLeft | Qt.AlignVCenter)
+    lay.addWidget(lab, 0, Qt.AlignLeft | Qt.AlignTop)
     return holder, width + 22
+
+
+class ExposureBar(QWidget):
+    """Barra da pontuação de exposição, dividida pelos pontos que vêm de cada gravidade.
+
+    O comprimento preenchido é a pontuação (0 a 100). Se os achados somarem mais de 100 pontos, a barra
+    enche e os segmentos ficam proporcionais à soma, para se ver de onde vem a maior parte do risco."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.counts: dict[str, int] = {}
+        self.setFixedHeight(16)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def set_counts(self, counts: dict[str, int]) -> None:
+        self.counts = dict(counts)
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        r = self.rect()
+        radius = r.height() / 2
+        p.setBrush(QColor(THEME["line"]))
+        p.drawRoundedRect(r, radius, radius)
+        points = {k: self.counts.get(k, 0) * SEV_POINTS[k] for k in SEV_POINTS}
+        total = sum(points.values())
+        if total:
+            from PySide6.QtGui import QPainterPath
+            clip = QPainterPath()
+            clip.addRoundedRect(r, radius, radius)
+            p.setClipPath(clip)
+            scale = r.width() / max(total, 100)
+            x = float(r.left())
+            for key in ("alta", "media", "baixa"):
+                w = points[key] * scale
+                if w > 0:
+                    p.setBrush(QColor(SEV_COLORS[key]))
+                    p.drawRect(int(round(x)), r.top(), int(round(x + w)) - int(round(x)), r.height())
+                    x += w
+        p.end()
+
+
+FORM_LABEL_WIDTH = 170
+FORM_FIELD_MAX = 560
+
+
+def align_forms(root: QWidget) -> None:
+    """Uma só grelha para todos os formulários: a coluna dos rótulos tem a mesma largura em todos os cartões e os
+    campos de texto/listas não esticam até à largura toda (um nome de servidor não precisa de 800 px)."""
+    for form in root.findChildren(QFormLayout):
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(10)
+        for row in range(form.rowCount()):
+            label = form.itemAt(row, QFormLayout.LabelRole)
+            field = form.itemAt(row, QFormLayout.FieldRole)
+            if label is not None and label.widget() is not None:
+                label.widget().setMinimumWidth(FORM_LABEL_WIDTH)
+            w = field.widget() if field is not None else None
+            if isinstance(w, (QLineEdit, QComboBox, QPlainTextEdit)) and w.maximumWidth() > FORM_FIELD_MAX:
+                w.setMaximumWidth(FORM_FIELD_MAX)
 
 
 def fill(table: QTableWidget, rows: list[list[Any]], keys: list[Any] | None = None) -> None:
@@ -406,6 +859,7 @@ def fill(table: QTableWidget, rows: list[list[Any]], keys: list[Any] | None = No
             text = "" if value is None else str(value)
             kind = BADGES.get(text) if c > 0 or text in ("Alta", "Média", "Baixa") else None
             item = QTableWidgetItem("" if kind else text)
+            item.setTextAlignment(Qt.AlignLeft | Qt.AlignTop)
             item.setData(Qt.UserRole + 1, text)
             if keys is not None and c == 0:
                 item.setData(Qt.UserRole, keys[r])
@@ -416,16 +870,6 @@ def fill(table: QTableWidget, rows: list[list[Any]], keys: list[Any] | None = No
                 item.setSizeHint(QSize(width, 40))
                 table.setCellWidget(r, c, widget)
     table.resizeRowsToContents()
-
-
-def vulns_rows(vulns: list[dict[str, Any]]) -> list[list[Any]]:
-    """Linhas da tabela de vulnerabilidades (a 1.ª coluna usa as etiquetas de gravidade Alta/Média/Baixa)."""
-    label = {"alta": "Alta", "media": "Média", "baixa": "Baixa"}
-    return [[label[v["severity"]], f"{v['priority_label'].split(' ')[0]} {v['cve']}", "; ".join(v.get("affected", [])),
-             "-" if v.get("cvss") is None else f"{v['cvss']:g}",
-             f"{v['epss']['epss']:.1%}" if v.get("epss") else "-", v.get("ease", "?"),
-             "Sim" if v.get("kev") else "", "Sim" if v.get("exploit_public") else "", f"{v.get('risk_score', 0):g}", v.get("mitigation", "")]
-            for v in vulns]
 
 
 def cell_text(table: QTableWidget, row: int, column: int) -> str:
@@ -454,124 +898,390 @@ def lines_of(widget: QPlainTextEdit) -> list[str]:
     return [l.strip() for l in widget.toPlainText().splitlines() if l.strip()]
 
 
-class PortScanFieldSet(QWidget):
-    """Todas as opções do varrimento de portas (módulo "ports"): usado no editor de fluxos e no diálogo "Analisar IPs".
+def restyle(widget: QWidget, name: str) -> None:
+    """Muda o objectName e volta a aplicar o QSS (o Qt não o faz sozinho)."""
+    widget.setObjectName(name)
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
 
-    As opções de simulação de rede (MAC/IP falsificados, decoys, fragmentação) só têm efeito com o nmap instalado
-    e privilégios de administrador/root; sem isso o motor ignora-as e avisa — ver engine/port_scan.py.
+
+class InlineMessage(QLabel):
+    """Mensagem junto ao formulário: diz o que falta e como resolver, sem abrir uma janela."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWordWrap(True)
+        self.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.hide()
+
+    def error(self, text: str) -> None:
+        self._show(text, "inlineError")
+
+    def ok(self, text: str) -> None:
+        self._show(text, "inlineOk")
+
+    def _show(self, text: str, name: str) -> None:
+        restyle(self, name)
+        self.setText(text)
+        self.setVisible(bool(text))
+
+    def clear(self) -> None:
+        self.setText("")
+        self.hide()
+
+
+def normalize_target(target: str) -> str:
+    """'https://Loja.Exemplo.pt/x' -> 'loja.exemplo.pt' (a autorização é por domínio ou IP)."""
+    t = target.strip().lower()
+    for prefix in ("https://", "http://"):
+        if t.startswith(prefix):
+            t = t[len(prefix):]
+    return t.split("/", 1)[0].rstrip(".")
+
+
+class AuthCheck(QWidget):
+    """Confirmação de autorização, lembrada por alvo: só pede para alvos que ainda não foram confirmados.
+    A lista fica em settings["authorized_targets"] e revê-se nas Definições."""
+
+    def __init__(self, text: str = AUTH_TEXT) -> None:
+        super().__init__()
+        self.targets: list[str] = []
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.box = QCheckBox()
+        self.box.setAccessibleName(text)
+        self.label = QLabel(text)
+        self.label.setObjectName("authText")
+        self.label.setWordWrap(True)
+        self.label.setCursor(Qt.PointingHandCursor)
+        self.label.mouseReleaseEvent = lambda _e: self.box.toggle()
+        row.addWidget(self.box, 0, Qt.AlignTop)
+        row.addWidget(self.label, 1)
+        self.ask = QWidget()
+        self.ask.setLayout(row)
+        self.known = hint("A autorização para estes alvos já foi confirmada. Pode rever a lista nas Definições.")
+        lay.addWidget(self.ask)
+        lay.addWidget(self.known)
+        self.set_targets([])
+
+    def pending(self) -> list[str]:
+        known = set(storage.load_settings().get("authorized_targets", []))
+        out: list[str] = []
+        for t in map(normalize_target, self.targets):
+            if t and t not in known and t not in out:
+                out.append(t)
+        return out
+
+    def set_targets(self, targets: list[str]) -> None:
+        self.targets = list(targets)
+        pending = self.pending()
+        all_known = bool(self.targets) and not pending
+        self.ask.setVisible(not all_known)
+        self.known.setVisible(all_known)
+
+    def ok(self) -> bool:
+        return not self.pending() or self.box.isChecked()
+
+    def remember(self) -> None:
+        pending = self.pending()
+        if pending:
+            s = storage.load_settings()
+            s["authorized_targets"] = sorted(set(s.get("authorized_targets", [])) | set(pending))
+            storage.save_settings(s)
+        self.box.setChecked(False)
+        self.set_targets(self.targets)
+
+
+class OptionCard(QPushButton):
+    """Cartão selecionável: título, descrição e uma linha de detalhe (fluxos de procura, intensidades)."""
+
+    def __init__(self, key: str, title: str, desc: str = "", detail: str = "", tag: str = "", warn: bool = False) -> None:
+        super().__init__()
+        self.key = key
+        self.setObjectName("optionCard")
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAccessibleName(title)
+        self.setAccessibleDescription(desc)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(4)
+        self.title = _label(title, "optTitle")
+        self.title.setWordWrap(True)
+        lay.addWidget(self.title)
+        if desc:
+            d = _label(desc, "optDesc")
+            d.setWordWrap(True)
+            lay.addWidget(d)
+        if detail:
+            x = _label(detail, "optSteps")
+            x.setWordWrap(True)
+            lay.addWidget(x)
+        if tag:
+            lay.addWidget(_label(tag, "tagWarn" if warn else "tagCalm"))
+        lay.addStretch(1)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return self.layout().totalHeightForWidth(width)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        hint_ = self.layout().totalSizeHint()
+        return QSize(max(160, hint_.width()), hint_.height())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(140, self.layout().totalMinimumSize().height())
+
+
+class Collapsible(QWidget):
+    """Secção com título que abre e fecha (fechada por omissão): as opções avançadas ficam fora do caminho."""
+    toggled = Signal(bool)
+
+    def __init__(self, title: str, expanded: bool = False) -> None:
+        super().__init__()
+        self.title = title
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        self.head = QPushButton()
+        self.head.setObjectName("disclosure")
+        self.head.setCheckable(True)
+        self.head.setCursor(Qt.PointingHandCursor)
+        self.head.toggled.connect(self.set_expanded)
+        self.body = QWidget()
+        self.body_lay = QVBoxLayout(self.body)
+        self.body_lay.setContentsMargins(18, 2, 0, 8)
+        self.body_lay.setSpacing(8)
+        lay.addWidget(self.head, 0, Qt.AlignLeft)
+        lay.addWidget(self.body)
+        self.set_expanded(expanded)
+
+    def set_expanded(self, on: bool) -> None:
+        self.head.blockSignals(True)
+        self.head.setChecked(on)
+        self.head.blockSignals(False)
+        self.head.setText(("▾  " if on else "▸  ") + self.title)
+        self.head.setAccessibleName(self.title)
+        self.body.setVisible(on)
+        self.toggled.emit(on)
+
+    def is_expanded(self) -> bool:
+        return self.head.isChecked()
+
+
+def confirm(parent: QWidget, title: str, text: str, action: str) -> bool:
+    """Confirmação de uma ação destrutiva: diz o que vai acontecer e o botão tem o verbo (não 'Sim/Não')."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Warning)
+    box.setWindowTitle("Footprinting Helper")
+    box.setText(f"<b>{title}</b>")
+    box.setInformativeText(text)
+    go = box.addButton(action, QMessageBox.DestructiveRole)
+    cancel = box.addButton("Cancelar", QMessageBox.RejectRole)
+    box.setDefaultButton(cancel)
+    box.exec()
+    return box.clickedButton() is go
+
+
+# Intensidades do varrimento de portas: o utilizador escolhe a intenção e não as 25 opções do nmap.
+# Cada uma é PortScanOptions() (modo conservador, ordem misturada…) com estas alterações.
+INTENSITIES: dict[str, dict[str, Any]] = {
+    "discreto": {"label": "Discreto",
+                 "desc": "Vê só que serviços conhecidos respondem. O mais rápido e o que menos se nota.",
+                 "options": {"preset": "conhecidas", "service_version": False, "scripts": "none"}},
+    "normal": {"label": "Normal (recomendado)",
+               "desc": "Serviços conhecidos, com a versão de cada um e os CVE conhecidos para essa versão.",
+               "options": {"preset": "conhecidas", "service_version": True, "scripts": "vulners"}},
+    "profundo": {"label": "Profundo",
+                 "desc": "As 1000 portas mais comuns, versões, CVE e verificações básicas. Mais lento; encontra mais.",
+                 "options": {"preset": "top1000", "service_version": True, "scripts": "vulners-basico"}},
+}
+# Campos que dizem "onde" e não "com que intensidade": não contam para reconhecer a intensidade escolhida.
+SCOPE_FIELDS = {"enabled", "extra_ips", "exclude_ips", "max_targets", "interface", "vuln_lookup"}
+
+
+def intensity_of(options: PortScanOptions) -> str | None:
+    current = {k: v for k, v in asdict(options).items() if k not in SCOPE_FIELDS}
+    for key, info in INTENSITIES.items():
+        ref = {k: v for k, v in asdict(PortScanOptions(**info["options"])).items() if k not in SCOPE_FIELDS}
+        if ref == current:
+            return key
+    return None
+
+
+class PortScanFieldSet(QWidget):
+    """Opções do varrimento de portas (módulo "ports"), usado no editor de fluxos e no diálogo "Analisar IPs".
+
+    Em cima, três intensidades (Discreto, Normal, Profundo). As opções técnicas ficam em "Personalizar opções" e a
+    simulação red-team (MAC/IP falsificados, decoys, fragmentação) numa secção à parte, fechada: só tem efeito com o
+    nmap e privilégios de administrador/root; sem isso o motor ignora-as e avisa (ver engine/port_scan.py).
     """
 
     def __init__(self) -> None:
         super().__init__()
+        self._applying = False
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
 
+        cards = QHBoxLayout()
+        cards.setSpacing(10)
+        self.intensity_cards: dict[str, OptionCard] = {}
+        for key, info in INTENSITIES.items():
+            card_ = OptionCard(key, info["label"], info["desc"])
+            card_.setAutoExclusive(False)
+            card_.clicked.connect(lambda _=False, k=key: self.apply_intensity(k))
+            cards.addWidget(card_)
+            self.intensity_cards[key] = card_
+        lay.addLayout(cards)
+        self.intensity_note = hint("Intensidade personalizada: alterou opções em Personalizar opções.")
+        lay.addWidget(self.intensity_note)
+
+        self.custom = Collapsible("Personalizar opções")
         form = QFormLayout()
-        self.mode = QComboBox()
-        self.mode.addItem("Conservador — espaçado (recomendado)", "furtivo")
-        self.mode.addItem("Rajada — rápido, mais alarmes", "rajada")
-        self.mode.setItemData(0, "Sondas espaçadas, uma de cada vez, para não disparar alarmes do IDS/IPS.", Qt.ToolTipRole)
-        self.mode.setItemData(1, RAJADA_WARNING, Qt.ToolTipRole)
-        form.addRow("Modo:", self.mode)
-        self.rajada_warning = QLabel("⚠ " + RAJADA_WARNING)
-        self.rajada_warning.setWordWrap(True)
-        self.rajada_warning.setStyleSheet(f"color:{SEV_COLORS['alta']}")
-        form.addRow(self.rajada_warning)
-        self.mode.currentIndexChanged.connect(self._update_visibility)
         self.preset = QComboBox()
         for key, info in PORT_PRESETS.items():
             self.preset.addItem(info["label"], key)
+            if info.get("description"):
+                self.preset.setItemData(self.preset.count() - 1, info["description"], Qt.ToolTipRole)
         self.preset.currentIndexChanged.connect(self._update_visibility)
         form.addRow("Portas:", self.preset)
         self.custom_ports = QLineEdit()
         self.custom_ports.setPlaceholderText("22,80,8000-8100")
-        self.custom_ports_label = QLabel("Lista personalizada:")
+        self.custom_ports_label = QLabel("Lista de portas:")
         form.addRow(self.custom_ports_label, self.custom_ports)
         self.protocol = QComboBox()
-        self.protocol.addItem("TCP", "tcp")
-        self.protocol.addItem("UDP", "udp")
-        self.protocol.addItem("Ambos", "ambos")
+        self.protocol.addItem("TCP (quase todos os serviços)", "tcp")
+        self.protocol.addItem("UDP (DNS, SNMP, VPN… mais lento)", "udp")
+        self.protocol.addItem("TCP e UDP", "ambos")
         form.addRow("Protocolo:", self.protocol)
+        self.mode = QComboBox()
+        self.mode.addItem("Conservador: sondas espaçadas (recomendado)", "furtivo")
+        self.mode.addItem("Rajada: tudo de seguida, mais alarmes", "rajada")
+        self.mode.setItemData(0, "Sondas espaçadas, uma de cada vez, para não disparar alarmes do IDS/IPS.", Qt.ToolTipRole)
+        self.mode.setItemData(1, RAJADA_WARNING, Qt.ToolTipRole)
+        form.addRow("Velocidade:", self.mode)
+        self.rajada_warning = QLabel("⚠ " + RAJADA_WARNING)
+        self.rajada_warning.setObjectName("inlineError")
+        self.rajada_warning.setWordWrap(True)
+        form.addRow(self.rajada_warning)
+        self.mode.currentIndexChanged.connect(self._update_visibility)
         self.scan_type = QComboBox()
-        for label, key in (("Automático (o nmap escolhe)", "auto"), ("Connect (sem privilégios)", "connect"),
-                          ("SYN (precisa de administrador/root)", "syn"), ("UDP", "udp"),
-                          ("Só descobrir se responde (ping)", "ping")):
+        for label, key in (("Automático (recomendado)", "auto"), ("Ligação completa (não precisa de administrador)", "connect"),
+                           ("Meia ligação, SYN (precisa de administrador/root)", "syn"), ("UDP", "udp"),
+                           ("Só ver se o IP responde (ping)", "ping")):
             self.scan_type.addItem(label, key)
-        form.addRow("Tipo de varrimento:", self.scan_type)
+        form.addRow("Como verificar:", self.scan_type)
         self.scripts = QComboBox()
-        for label, key in (("Nenhum", "none"), ("Básico", "basico"), ("Seguro ('safe' do nmap)", "seguro"),
-                           ("Vulnerabilidades (vulners: CVE e exploits)", "vulners"),
-                           ("Vulnerabilidades + básico", "vulners-basico")):
+        for label, key in (("Nenhuma", "none"), ("Básicas: informação dos serviços", "basico"),
+                           ("Seguras: scripts 'safe' do nmap", "seguro"),
+                           ("Vulnerabilidades conhecidas (CVE e exploits)", "vulners"),
+                           ("Vulnerabilidades + básicas", "vulners-basico")):
             self.scripts.addItem(label, key)
-        form.addRow("Scripts (NSE):", self.scripts)
-        lay.addLayout(form)
+        form.addRow("Verificações extra:", self.scripts)
+        self.custom.body_lay.addLayout(form)
+        self.service_version = QCheckBox("Identificar a versão de cada serviço (necessário para encontrar CVE)")
+        self.os_detection = QCheckBox("Identificar o sistema operativo (precisa de administrador/root)")
+        self.custom.body_lay.addWidget(self.service_version)
+        self.custom.body_lay.addWidget(self.os_detection)
 
-        self.service_version = QCheckBox("Identificar versão dos serviços")
-        self.os_detection = QCheckBox("Identificar o sistema operativo")
-        self.os_detection.setToolTip("Tentar identificar o sistema operativo (precisa de administrador/root).")
-        lay.addWidget(self.service_version)
-        lay.addWidget(self.os_detection)
-
-        adv = QGroupBox("Opções avançadas de tempo e alvos")
-        adv.setCheckable(True)
-        adv.setChecked(False)
-        af = QFormLayout(adv)
+        self.advanced = Collapsible("Tempo e alvos")
+        af = QFormLayout()
         self.timing_override = QComboBox()
-        self.timing_override.addItem("Automático pelo modo", "")
+        self.timing_override.addItem("Automático pela velocidade", "")
         for key, label in TIMING_LABELS.items():
-            self.timing_override.addItem(f"{key} — {label}", key)
-        af.addRow("Perfil de tempo:", self.timing_override)
+            self.timing_override.addItem(f"{key}: {label}", key)
+        af.addRow("Perfil de tempo do nmap:", self.timing_override)
         self.scan_delay_ms = QSpinBox(maximum=600000, suffix=" ms")
+        self.scan_delay_ms.setSpecialValueText("automático")
         af.addRow("Intervalo entre sondas:", self.scan_delay_ms)
         self.max_rate = QSpinBox(maximum=1000000, suffix=" pacotes/s")
+        self.max_rate.setSpecialValueText("sem limite")
         af.addRow("Taxa máxima:", self.max_rate)
         self.host_timeout = QSpinBox(maximum=86400, suffix=" s")
-        af.addRow("Desistir de um alvo após:", self.host_timeout)
-        self.randomize_hosts = QCheckBox("Misturar a ordem dos alvos")
+        self.host_timeout.setSpecialValueText("sem limite")
+        af.addRow("Desistir de um IP após:", self.host_timeout)
+        self.randomize_hosts = QCheckBox("Misturar a ordem dos IPs")
         self.randomize_ports = QCheckBox("Misturar a ordem das portas")
         af.addRow(self.randomize_hosts)
         af.addRow(self.randomize_ports)
         self.source_port = QSpinBox(maximum=65535)
+        self.source_port.setSpecialValueText("qualquer")
         af.addRow("Porta de origem:", self.source_port)
         self.max_targets = QSpinBox(minimum=1, maximum=64, value=5)
-        af.addRow("Máx. de alvos:", self.max_targets)
+        af.addRow("Máximo de IPs:", self.max_targets)
         self.exclude_ips = QLineEdit()
         self.exclude_ips.setPlaceholderText("IPs a nunca analisar, separados por vírgula")
-        af.addRow("Excluir:", self.exclude_ips)
-        lay.addWidget(adv)
+        af.addRow("Nunca analisar:", self.exclude_ips)
+        self.advanced.body_lay.addLayout(af)
+        self.custom.body_lay.addWidget(self.advanced)
+        lay.addWidget(self.custom)
 
-        red = QGroupBox("Simulação de rede para red/blue team")
-        red.setCheckable(True)
-        red.setChecked(False)
-        rf = QFormLayout(red)
-        rf.addRow(hint("Só funcionam com o nmap e privilégios de administrador/root. O IP de origem falsificado não "
-                      "traz resultados reais: serve para gerar tráfego que o vosso IDS/IPS deve detetar."))
+        self.red = Collapsible("Simulação red-team (testar o vosso IDS)")
+        self.red.body_lay.addWidget(hint("Só para testar se a vossa deteção funciona. Precisa do nmap e de privilégios de "
+                                         "administrador/root. O IP de origem falsificado não traz resultados reais: só gera "
+                                         "tráfego que o IDS/IPS deve detetar."))
+        rf = QFormLayout()
         self.spoof_mac_mode = QComboBox()
-        self.spoof_mac_mode.addItem("Original", "none")
+        self.spoof_mac_mode.addItem("O da placa de rede", "none")
         self.spoof_mac_mode.addItem("Aleatório", "random")
         self.spoof_mac_mode.addItem("Personalizado…", "custom")
         self.spoof_mac_mode.currentIndexChanged.connect(self._update_visibility)
         rf.addRow("MAC de origem:", self.spoof_mac_mode)
         self.spoof_mac_custom = QLineEdit()
         self.spoof_mac_custom.setPlaceholderText("AA:BB:CC:DD:EE:FF ou nome do fabricante")
-        self.spoof_mac_label = QLabel("MAC/fabricante:")
+        self.spoof_mac_label = QLabel("MAC ou fabricante:")
         rf.addRow(self.spoof_mac_label, self.spoof_mac_custom)
         self.decoys = QLineEdit()
         self.decoys.setPlaceholderText("RND:5, 198.51.100.7, ME")
-        rf.addRow("Decoys:", self.decoys)
+        rf.addRow("IPs-isco (decoys):", self.decoys)
         self.fragment_packets = QCheckBox("Fragmentar pacotes")
         rf.addRow(self.fragment_packets)
         self.mtu = QSpinBox(maximum=9000)
-        rf.addRow("MTU personalizado:", self.mtu)
+        self.mtu.setSpecialValueText("automático")
+        rf.addRow("MTU:", self.mtu)
         self.spoof_ip = QLineEdit()
         self.spoof_ip.setPlaceholderText("198.51.100.9")
         rf.addRow("IP de origem falsificado:", self.spoof_ip)
         self.interface = QLineEdit()
         self.interface.setPlaceholderText("eth0")
         rf.addRow("Interface de rede:", self.interface)
-        lay.addWidget(red)
+        self.red.body_lay.addLayout(rf)
+        lay.addWidget(self.red)
+
+        for combo in self.findChildren(QComboBox):
+            combo.currentIndexChanged.connect(self._sync_intensity)
+        for box in self.findChildren(QCheckBox):
+            box.toggled.connect(self._sync_intensity)
+        for spin in self.findChildren(QSpinBox):
+            spin.valueChanged.connect(self._sync_intensity)
+        for edit in (self.custom_ports, self.decoys, self.spoof_ip, self.spoof_mac_custom):
+            edit.textChanged.connect(self._sync_intensity)
         self._fit_to_width()
         self.set_values({})
+
+    def apply_intensity(self, key: str) -> None:
+        """Aplica uma intensidade, mantendo o âmbito (IPs a excluir, máximo de IPs, interface)."""
+        current = self.values()
+        base = asdict(PortScanOptions(**INTENSITIES[key]["options"]))
+        for field_ in ("exclude_ips", "max_targets", "interface"):
+            base[field_] = getattr(current, field_)
+        self.set_values(base)
+
+    def _sync_intensity(self, *_args) -> None:
+        if self._applying:
+            return
+        key = intensity_of(self.values())
+        for k, card_ in self.intensity_cards.items():
+            card_.setChecked(k == key)
+        self.intensity_note.setVisible(key is None)
+        if key is None and not self.custom.is_expanded():
+            self.custom.set_expanded(True)
 
     def _fit_to_width(self) -> None:
         """As listas (QComboBox) não impõem a largura do texto mais comprido: encolhem com a janela e a lista
@@ -620,6 +1330,7 @@ class PortScanFieldSet(QWidget):
 
     def set_values(self, data: dict[str, Any]) -> None:
         o = PortScanOptions.from_dict(data)
+        self._applying = True
 
         def pick(combo: QComboBox, value: Any) -> None:
             i = combo.findData(value)
@@ -650,49 +1361,303 @@ class PortScanFieldSet(QWidget):
         self.spoof_ip.setText(o.spoof_ip)
         self.interface.setText(o.interface)
         self._update_visibility()
+        self._applying = False
+        self._sync_intensity()
+        red_on = o.spoof_mac != "none" or bool(o.decoys or o.fragment_packets or o.mtu or o.spoof_ip)
+        if red_on:
+            self.red.set_expanded(True)
+
+
+SEV_ORDER = {"alta": 0, "media": 1, "baixa": 2}
+
+
+def _esc(value: Any) -> str:
+    import html
+    return html.escape(str(value if value is not None else ""))
+
+
+def _link(text: str, url: str | None) -> str:
+    return f"<a href='{_esc(url)}'>{_esc(text)}</a>" if url and str(url).startswith("https://") else ""
+
+
+def cvss_words(score: float | None) -> str:
+    if score is None:
+        return "sem pontuação CVSS"
+    level = "crítica" if score >= 9 else "alta" if score >= 7 else "média" if score >= 4 else "baixa"
+    return f"CVSS {score:g} de 10: gravidade técnica {level}"
+
+
+def vuln_detail_html(v: dict[str, Any]) -> str:
+    """Explica uma vulnerabilidade em linguagem simples: porque está nesta posição e o que fazer."""
+    muted = THEME["muted"]
+    facts = [cvss_words(v.get("cvss"))]
+    if v.get("epss"):
+        facts.append(f"EPSS {v['epss']['epss']:.0%}: probabilidade de ser explorada nos próximos 30 dias")
+    facts.append("Na lista CISA KEV: já foi explorada em ataques reais" if v.get("kev") else "Não está na lista CISA KEV de vulnerabilidades já exploradas")
+    facts.append("Há exploit público" if v.get("exploit_public") else "Sem exploit público conhecido")
+    if v.get("ease"):
+        facts.append(f"Facilidade de exploração: {v['ease']}")
+    links = [x for x in (_link("NVD", v.get("links", {}).get("nvd")), _link("cvedetails", v.get("links", {}).get("cvedetails")),
+                         _link("vulners", v.get("links", {}).get("vulners"))) if x]
+    links += [_link(f"exploit {i + 1}", u) for i, u in enumerate(v.get("exploit_refs", [])[:3])]
+    links += [_link(f"correção {i + 1}", u) for i, u in enumerate(v.get("patch_refs", [])[:3])]
+    reasons = "; ".join(v.get("reasons", []))
+    return (f"<p style='margin:0'><b>{_esc(v.get('cve'))}</b> <span style='color:{muted}'>{_esc(v.get('priority_label'))}, "
+            f"risco {_esc(v.get('risk_score'))} de 10</span></p>"
+            f"<p style='margin:6px 0 0'>Onde: {_esc('; '.join(v.get('affected', [])) or '-')}</p>"
+            + (f"<p style='margin:6px 0 0'>Porque está nesta posição: {_esc(reasons)}.</p>" if reasons else "")
+            + "<ul style='margin:6px 0 0 -20px'>" + "".join(f"<li>{_esc(f)}</li>" for f in facts) + "</ul>"
+            + f"<p style='margin:8px 0 0'><b>Como corrigir</b><br>{_esc(v.get('mitigation') or '-')}</p>"
+            + (f"<p style='margin:8px 0 0'>{'&nbsp;&nbsp; '.join(links)}</p>" if links else ""))
+
+
+def detail_pane() -> tuple[QFrame, QLabel]:
+    pane = QFrame()
+    pane.setObjectName("detailPane")
+    pane.setMinimumWidth(300)
+    pane.setMaximumWidth(400)
+    pane.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+    pl = QVBoxLayout(pane)
+    pl.setContentsMargins(16, 12, 16, 12)
+    text = QLabel()
+    text.setWordWrap(True)
+    text.setTextFormat(Qt.RichText)
+    text.setOpenExternalLinks(True)
+    text.setTextInteractionFlags(Qt.TextBrowserInteraction)
+    text.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+    pl.addWidget(text)
+    pl.addStretch(1)
+    return pane, text
+
+
+class FindingsView(QWidget):
+    """Achados: filtro por gravidade, lista ordenada (alta primeiro) e, por baixo, o detalhe com "Como corrigir"."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.findings: list[dict[str, Any]] = []
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 8, 0, 0)
+        lay.setSpacing(10)
+        pills = QHBoxLayout()
+        pills.setSpacing(6)
+        self.filters: dict[str, QPushButton] = {}
+        for key in ("todas", "alta", "media", "baixa"):
+            b = pill("")
+            b.setAutoExclusive(True)
+            b.clicked.connect(lambda _=False, k=key: self.set_filter(k))
+            pills.addWidget(b)
+            self.filters[key] = b
+        pills.addStretch(1)
+        lay.addLayout(pills)
+        self.empty = QLabel()
+        self.empty.setObjectName("emptyState")
+        self.empty.setWordWrap(True)
+        lay.addWidget(self.empty)
+        self.table = make_table(["Gravidade", "Área", "O que foi encontrado"], stretch=2)
+        self.table.setMinimumHeight(300)
+        self.table.itemSelectionChanged.connect(self._show_detail)
+        self.pane, self.detail = detail_pane()
+        split = QHBoxLayout()
+        split.setSpacing(14)
+        split.addWidget(self.table, 3)
+        split.addWidget(self.pane, 2)
+        lay.addLayout(split, 1)
+        self.filter = "todas"
+
+    def set_findings(self, findings: list[dict[str, Any]], empty_text: str = "Esta análise não encontrou nada a corrigir neste alvo.") -> None:
+        self.findings = sorted(findings, key=lambda f: SEV_ORDER.get(f.get("severity"), 9))
+        counts = {k: sum(1 for f in self.findings if f.get("severity") == k) for k in SEV_ORDER}
+        labels = {"todas": f"Todas  {len(self.findings)}", "alta": f"Alta  {counts['alta']}",
+                  "media": f"Média  {counts['media']}", "baixa": f"Baixa  {counts['baixa']}"}
+        for k, b in self.filters.items():
+            b.setText(labels[k])
+            b.setEnabled(k == "todas" or counts.get(k, 0) > 0)
+        fill(self.table, [[SEV[f["severity"]], f.get("area", ""), f.get("text", "")] for f in self.findings])
+        self.empty.setText(empty_text)
+        has = bool(self.findings)
+        self.empty.setVisible(not has)
+        self.table.setVisible(has)
+        self.pane.setVisible(has)
+        for b in self.filters.values():
+            b.setVisible(has)
+        self.set_filter("todas")
+
+    def set_filter(self, key: str) -> None:
+        self.filter = key
+        self.filters[key].setChecked(True)
+        first = -1
+        for row, f in enumerate(self.findings):
+            hidden = key != "todas" and f.get("severity") != key
+            self.table.setRowHidden(row, hidden)
+            if not hidden and first < 0:
+                first = row
+        if first >= 0:
+            self.table.selectRow(first)
+        else:
+            self.detail.setText("")
+
+    def visible_count(self) -> int:
+        return sum(1 for r in range(self.table.rowCount()) if not self.table.isRowHidden(r))
+
+    def _show_detail(self) -> None:
+        row = self.table.currentRow()
+        if not (0 <= row < len(self.findings)):
+            return
+        f = self.findings[row]
+        color = SEV_COLORS.get(f.get("severity"), THEME["muted"])
+        self.detail.setText(f"<p style='margin:0'><b style='color:{color}'>{SEV[f['severity']]}</b> "
+                            f"<span style='color:{THEME['muted']}'>{_esc(f.get('area'))}</span></p>"
+                            f"<p style='margin:6px 0 0'>{_esc(f.get('text'))}</p>"
+                            f"<p style='margin:10px 0 0'><b>Como corrigir</b><br>{_esc(f.get('fix') or 'Sem recomendação específica.')}</p>")
+
+
+VULN_HEADER_TIPS = ["Ordem de prioridade: primeiro o que é mais provável de ser explorado (KEV, exploit público, EPSS, CVSS).",
+                    "Identificador da vulnerabilidade. Duplo clique abre a página na NVD.",
+                    "IP, porta e serviço onde a versão vulnerável foi vista.",
+                    "Os motivos desta prioridade, em resumo.",
+                    "Risco combinado de 0 a 10 (gravidade, probabilidade de exploração e facilidade)."]
+
+
+class VulnView(QWidget):
+    """Vulnerabilidades (CVE) por prioridade: 5 colunas e, por baixo, a explicação em linguagem simples."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.vulns: list[dict[str, Any]] = []
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 8, 0, 0)
+        lay.setSpacing(10)
+        self.empty = QLabel()
+        self.empty.setObjectName("emptyState")
+        self.empty.setWordWrap(True)
+        lay.addWidget(self.empty)
+        self.table = make_table(["Prioridade", "CVE", "Onde", "Porquê", "Risco"], stretch=3)
+        for i, tip in enumerate(VULN_HEADER_TIPS):
+            self.table.horizontalHeaderItem(i).setToolTip(tip)
+        self.table.itemSelectionChanged.connect(self._show_detail)
+        self.table.cellDoubleClicked.connect(self._open)
+        self.table.setMinimumHeight(300)
+        self.pane, self.detail = detail_pane()
+        split = QHBoxLayout()
+        split.setSpacing(14)
+        split.addWidget(self.table, 3)
+        split.addWidget(self.pane, 2)
+        lay.addLayout(split, 1)
+        self.note = hint("")
+        lay.addWidget(self.note)
+
+    def set_vulns(self, vulns: list[dict[str, Any]], empty_text: str, note: str = "") -> None:
+        self.vulns = list(vulns)
+        label = {"alta": "Alta", "media": "Média", "baixa": "Baixa"}
+        fill(self.table, [[label.get(v.get("severity"), "Baixa"), v.get("cve", ""), "; ".join(v.get("affected", [])[:2]),
+                           "; ".join(v.get("reasons", [])[:2]), f"{v.get('risk_score', 0):g}"] for v in self.vulns],
+             [v.get("links", {}).get("nvd") for v in self.vulns])
+        has = bool(self.vulns)
+        self.empty.setText(empty_text)
+        self.empty.setVisible(not has)
+        self.table.setVisible(has)
+        self.pane.setVisible(has)
+        self.note.setText(note)
+        self.note.setVisible(has and bool(note))
+        if has:
+            self.table.selectRow(0)
+
+    def _show_detail(self) -> None:
+        row = self.table.currentRow()
+        if 0 <= row < len(self.vulns):
+            self.detail.setText(vuln_detail_html(self.vulns[row]))
+
+    def _open(self, row: int, _column: int) -> None:
+        url = self.table.item(row, 0).data(Qt.UserRole) if self.table.item(row, 0) else None
+        if url and str(url).startswith("https://"):
+            QDesktopServices.openUrl(QUrl(url))
+
+
+def open_ports_rows(hosts: list[dict[str, Any]]) -> list[list[Any]]:
+    rows = []
+    for h in hosts:
+        open_ports = [p for p in h.get("ports", []) if p.get("state") == "open"]
+        if not open_ports:
+            rows.append([h["ip"], "-", "-", "Nenhuma porta aberta nas portas testadas."])
+        for p in sorted(open_ports, key=lambda x: x["port"]):
+            mark = "⚠ " if p["port"] in RISKY_PORTS else ""
+            rows.append([h["ip"], f"{mark}{p['port']}/{p['protocol']}", p.get("service") or "-",
+                         " ".join(x for x in (p.get("product"), p.get("version")) if x) or "-"])
+    return rows
 
 
 class PortScanDialog(QDialog):
-    """Análise de IP isolada: escolhe os IPs, configura o varrimento, corre e mostra o resultado."""
+    """Análise de IP isolada: IPs, intensidade, autorização; depois o resultado em separadores."""
 
     def __init__(self, parent: QWidget, candidate_ips: list[str], notes: list[str], source_scan_id: str | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Analisar IPs")
-        self.resize(640, 720)
+        self.setObjectName("settingsDialog")      # mesmo fundo que a janela de definições
+        self.resize(760, 620)
         self.source_scan_id = source_scan_id
         self.job_id: str | None = None
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 16)
+        lay.setSpacing(10)
         caps = port_scan_capabilities()
         notice = ("O varrimento de portas manda pacotes diretamente aos IPs indicados: é mais intrusivo do que o "
-                 "resto desta ferramenta. Use só em sistemas da sua organização ou com autorização escrita.")
+                  "resto desta ferramenta.")
         if not caps["nmap_installed"]:
-            notice += "\nO nmap não está instalado nesta máquina; vai ser usado um scanner interno, mais limitado."
+            notice += " O nmap não está instalado; vai ser usado um scanner interno, mais limitado."
         lay.addWidget(hint(notice))
-        for n in notes:
-            lay.addWidget(hint(n))
-        lay.addWidget(QLabel("IPs ou nomes (um por linha):"))
+
+        self.form_area = QWidget()
+        fl = QVBoxLayout(self.form_area)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.setSpacing(10)
+        fl.addWidget(QLabel("IPs ou nomes, um por linha:"))
         self.ips = QPlainTextEdit("\n".join(candidate_ips))
         self.ips.setMaximumHeight(90)
-        lay.addWidget(self.ips)
+        fl.addWidget(self.ips)
+        for n in notes:
+            fl.addWidget(hint(n))
+        fl.addWidget(QLabel("Intensidade:"))
         self.fields = PortScanFieldSet()
-        lay.addWidget(scrollable(self.fields))
-        self.authorized = QCheckBox(AUTH_TEXT)
-        lay.addWidget(self.authorized)
+        fl.addWidget(self.fields)
+        self.cmd = Collapsible("Ver o comando nmap")
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
-        self.output.setMaximumHeight(140)
-        lay.addWidget(self.output)
-        self.table = make_table(["IP", "Estado", "Porta", "Serviço", "Produto/versão"])
-        lay.addWidget(self.table, 1)
+        self.output.setMaximumHeight(120)
+        self.cmd.body_lay.addWidget(self.output)
+        self.cmd.toggled.connect(lambda on: self.preview() if on else None)
+        fl.addWidget(self.cmd)
+        fl.addStretch(1)
+        self.form_scroll = scrollable(self.form_area)
+        lay.addWidget(self.form_scroll, 1)
+
+        self.result_tabs = QTabWidget()
+        self.table = make_table(["IP", "Porta", "Serviço", "Produto/versão"])
+        self.vulns = VulnView()
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        self.result_tabs.addTab(self.table, "Portas abertas")
+        self.result_tabs.addTab(self.vulns, "Vulnerabilidades")
+        self.result_tabs.addTab(self.details, "Detalhes técnicos")
+        self.result_tabs.hide()
+        lay.addWidget(self.result_tabs, 1)
+
+        self.auth = AuthCheck()
+        self.ips.textChanged.connect(lambda: self.auth.set_targets(self._ips()))
+        self.auth.set_targets(self._ips())
+        lay.addWidget(self.auth)
+        self.msg = InlineMessage()
+        lay.addWidget(self.msg)
         row = QHBoxLayout()
-        preview = QPushButton("Pré-visualizar comando")
-        preview.clicked.connect(self.preview)
         self.go = primary("Iniciar varrimento")
         self.go.clicked.connect(self.start)
+        self.again = QPushButton("Alterar opções")
+        self.again.clicked.connect(self.show_form)
+        self.again.hide()
         close = QPushButton("Fechar")
         close.clicked.connect(self.accept)
-        row.addWidget(preview)
         row.addWidget(self.go)
+        row.addWidget(self.again)
         row.addStretch(1)
         row.addWidget(close)
         lay.addLayout(row)
@@ -703,10 +1668,17 @@ class PortScanDialog(QDialog):
     def _ips(self) -> list[str]:
         return lines_of(self.ips)
 
+    def show_form(self) -> None:
+        self.result_tabs.hide()
+        self.form_scroll.show()
+        self.again.hide()
+        self.auth.show()
+        self.msg.clear()
+
     def preview(self) -> None:
         ips = self._ips()
         if not ips:
-            self.output.setPlainText("Indique pelo menos um IP.")
+            self.output.setPlainText("Indique pelo menos um IP para ver o comando.")
             return
         caps = port_scan_capabilities()
         result = preview_command(self.fields.values(), ips, caps["elevated"])
@@ -718,11 +1690,12 @@ class PortScanDialog(QDialog):
     def start(self) -> None:
         ips = self._ips()
         if not ips:
-            return self.output.setPlainText("Indique pelo menos um IP.")
-        if not self.authorized.isChecked():
-            return self.output.setPlainText("Confirme a autorização antes de iniciar.")
+            return self.msg.error("Indique pelo menos um IP ou nome, um por linha.")
+        if not self.auth.ok():
+            return self.msg.error("Marque a confirmação de autorização para estes IPs.")
+        self.auth.remember()
         self.go.setEnabled(False)
-        self.output.setPlainText("A analisar…")
+        self.msg.ok("A analisar…")
         self.job_id = jobs.start_port_scan(ips, self.fields.values(), self.source_scan_id)
         self.timer.start()
 
@@ -730,41 +1703,40 @@ class PortScanDialog(QDialog):
         job = next((j for j in jobs.list() if j["id"] == self.job_id), None)
         if not job or job["status"] == "a correr":
             if job:
-                self.output.setPlainText("A analisar…\n" + job.get("progress", {}).get("portas", ""))
+                self.msg.ok("A analisar… " + job.get("progress", {}).get("portas", ""))
             return
         self.timer.stop()
         self.go.setEnabled(True)
         if job["status"] != "concluida":
-            self.output.setPlainText(f"Falhou: {job.get('error', '?')}")
-            return
+            return self.msg.error(f"O varrimento falhou: {job.get('error', 'erro desconhecido')}. Veja as opções e tente de novo.")
         record = storage.load_portscan(job["portscan_id"])
         result = (record or {}).get("result") or {}
-        rows = []
-        for h in result.get("hosts", []):
-            open_ports = [p for p in h.get("ports", []) if p.get("state") == "open"]
-            if not open_ports:
-                rows.append([h["ip"], h.get("status", "-"), "-", "-", "Nenhuma porta aberta nas testadas."])
-            for p in sorted(open_ports, key=lambda x: x["port"]):
-                rows.append([h["ip"], h.get("status", "-"), f"{p['port']}/{p['protocol']}", p.get("service") or "-",
-                           " ".join(x for x in (p.get("product"), p.get("version")) if x) or "-"])
+        rows = open_ports_rows(result.get("hosts", []))
         fill(self.table, rows)
-        out = f"Motor: {result.get('engine', '-')}  ·  guardado como {job['portscan_id']}"
+        n_open = sum(1 for r in rows if r[1] != "-")
+        vr = result.get("vulns") or {}
+        self.vulns.set_vulns(vr.get("vulns", []), "Não foram encontradas vulnerabilidades conhecidas para as versões vistas. "
+                             "Para as procurar, use a intensidade Normal ou Profunda (identifica versões).", vr.get("note", ""))
+        self.result_tabs.setTabText(0, f"Portas abertas ({n_open})")
+        self.result_tabs.setTabText(1, f"Vulnerabilidades ({len(vr.get('vulns', []))})")
+        out = f"Motor: {result.get('engine', '-')}\nGuardado como {job['portscan_id']}"
+        if result.get("commands"):
+            out += "\n\nComandos:\n" + "\n".join(" ".join(c) for c in result["commands"])
         if result.get("output_files"):
             out += "\n\nOutputs dos comandos:\n" + "\n".join("- " + f for f in result["output_files"])
         if result.get("diff"):
             out += "\n\nMudou desde o último varrimento:\n" + "\n".join("- " + n for n in result["diff"])
-        vr = result.get("vulns") or {}
-        if vr.get("vulns"):
-            out += f"\n\nVulnerabilidades (CVE) por prioridade — {len(vr['vulns'])} candidatas:\n" + "\n".join(
-                f"- {v['priority_label'].split(' ')[0]} {v['cve']} ({', '.join(v['affected'][:2])}): "
-                f"{'; '.join(v['reasons'])}. {v['links']['nvd']}" for v in vr["vulns"][:20])
-            out += "\n" + vr.get("note", "")
         for svc in vr.get("exploit_services", []):
             out += (f"\n- {svc['ip']}:{svc['port']} {svc['product']}: {svc['exploits_total']} exploits públicos "
                     f"({svc['exploits'][0]['url']})")
         if result.get("warnings"):
             out += "\n\nAvisos:\n" + "\n".join("- " + w for w in result["warnings"])
-        self.output.setPlainText(out)
+        self.details.setPlainText(out)
+        self.form_scroll.hide()
+        self.auth.hide()
+        self.result_tabs.show()
+        self.again.show()
+        self.msg.ok(f"Varrimento concluído: {n_open} porta(s) aberta(s), {len(vr.get('vulns', []))} vulnerabilidade(s) candidata(s).")
 
 
 class MainWindow(QMainWindow):
@@ -773,7 +1745,8 @@ class MainWindow(QMainWindow):
         self.app = app
         self.bridge = Bridge()
         self.settings = storage.load_settings()
-        self.dark = self.settings.get("theme", "dark") == "dark"
+        self.theme = theme_pref(self.settings)
+        self.dark = resolve_dark(self.theme, app)
         self.finished_jobs: set[str] = set()
         self.current_result: dict[str, Any] | None = None
         self.quitting = False
@@ -814,39 +1787,36 @@ class MainWindow(QMainWindow):
         root_lay.addWidget(side)
         root_lay.addWidget(stack, 1)
         self.setCentralWidget(root)
-        subtitles = {"Analisar": "Descubra o que a sua organização expõe a quem a observa de fora.",
-                     "Fluxo de procura": "Defina os passos que cada análise executa.",
+        subtitles = {"Início": "", "Analisar": "Escolha os domínios e o fluxo de procura. A análise corre em segundo plano.",
+                     "Fluxos de procura": "Um fluxo é a lista de passos que uma análise executa. Crie os seus a partir dos de origem.",
                      "Agendamento": "Marque análises para uma hora certa ou crie rotinas.",
-                     "Relatório": "Escolha o que entra no relatório e se é enviado por e-mail no fim.",
                      "Resultados": "Histórico das análises, achados e relatórios.",
-                     "Analisar e-mail": "Veja de onde veio uma mensagem e se é de confiança.",
-                     "Definições": "Organização, bandeja do sistema, servidor de e-mail e token do cvedetails.com."}
-        for title, build in (("Analisar", self.tab_scan), ("Fluxo de procura", self.tab_flows),
-                             ("Agendamento", self.tab_schedule), ("Relatório", self.tab_report),
-                             ("Resultados", self.tab_results), ("Analisar e-mail", self.tab_email),
-                             ("Definições", self.tab_settings)):
-            self.tabs.addTab(build(), title, subtitles[title])
+                     "Analisar e-mail": "Veja de onde veio uma mensagem e se é de confiança."}
+        for title, build in (("Início", self.tab_home), ("Analisar", self.tab_scan), ("Resultados", self.tab_results),
+                             ("Agendamento", self.tab_schedule), ("Fluxos de procura", self.tab_flows),
+                             ("Analisar e-mail", self.tab_email)):
+            self.tabs.addTab(build(), title, subtitles[title], header=title != "Início")
         self.tabs.currentChanged.connect(self.on_tab)
+        align_forms(stack)
         sl.addStretch(1)
-        self.theme_btn = QPushButton()
-        self.theme_btn.setObjectName("navSmall")
-        self.theme_btn.clicked.connect(self.toggle_theme)
-        quit_btn = QPushButton("Sair")
-        quit_btn.setObjectName("navSmall")
-        quit_btn.clicked.connect(self.quit)
-        version = QLabel(f"  v{__version__}")
-        version.setObjectName("brandSub")
-        for x in (self.theme_btn, quit_btn, version):
-            x.setCursor(Qt.PointingHandCursor) if isinstance(x, QPushButton) else None
-            sl.addWidget(x)
-        self.update_theme_button()
+        # Canto inferior esquerdo: botão de conta que abre o menu (Definições, Tema, Ajuda, Sair).
+        self.account_btn = AccountButton()
+        self.account_menu = AccountMenu(self)
+        self.account_btn.clicked.connect(self.toggle_account_menu)
+        self.account_menu.closed.connect(lambda: self.account_btn.setChecked(False))
+        sl.addWidget(self.account_btn)
+        self.settings_dialog = self.build_settings_dialog()
+        QShortcut(QKeySequence("Ctrl+,"), self, self.open_settings)
+        try:
+            app.styleHints().colorSchemeChanged.connect(self.on_system_scheme)
+        except AttributeError:
+            pass
         self.tabs.setCurrentIndex(0)
         for spin in self.findChildren(QAbstractSpinBox):
             edit = spin.findChild(QLineEdit)
             if edit is not None:
                 edit.setTextMargins(6, 0, 0, 0)
         self.statusBar().setSizeGripEnabled(False)
-        self.statusBar().showMessage(f"Os dados ficam só neste computador, em {DATA_DIR}")
 
         self.tray: QSystemTrayIcon | None = None
         if QSystemTrayIcon.isSystemTrayAvailable():
@@ -864,9 +1834,12 @@ class MainWindow(QMainWindow):
         self.load_settings_form()
         self.refresh_schedules()
         self.refresh_results()
+        self.sync_theme_controls()
+        self.refresh_home()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll_jobs)
         self.timer.start(1000)
+        self.poll_jobs()
 
     # ------------------------------------------------------------------ geral
     def info(self, text: str) -> None:
@@ -886,7 +1859,8 @@ class MainWindow(QMainWindow):
 
     def quit(self) -> None:
         if any(j["status"] == "a correr" for j in jobs.list()):
-            if QMessageBox.question(self, "Footprinting Helper", "Há análises a correr. Sair mesmo assim?") != QMessageBox.Yes:
+            if not confirm(self, "Há análises a correr.", "Se sair agora, as análises em curso são interrompidas e não ficam guardadas.",
+                           "Sair mesmo assim"):
                 return
         self.quitting = True
         self.app.quit()
@@ -938,46 +1912,347 @@ class MainWindow(QMainWindow):
         if choice == "hide":
             self.hide()
 
-    def update_theme_button(self) -> None:
-        self.theme_btn.setText("Tema claro" if self.dark else "Tema escuro")
+    # ------------------------------------------------- tema, menu de conta e definições
+    def set_theme(self, pref: str) -> None:
+        """Aplica e grava o tema: 'light', 'dark' ou 'system'."""
+        self.theme = pref if pref in ("light", "dark", "system") else "dark"
+        s = storage.load_settings()
+        s["theme"] = self.theme
+        storage.save_settings(s)
+        self.settings["theme"] = self.theme
+        self._apply_dark(resolve_dark(self.theme, self.app))
+        self.sync_theme_controls()
+
+    def _apply_dark(self, dark: bool) -> None:
+        changed = dark != self.dark
+        self.dark = dark
+        apply_theme(self.app, dark)
+        if changed:
+            if self.current_result:
+                self.show_result(self.current_result)
+            self.refresh_home()           # as barras de exposição usam as cores do tema
 
     def toggle_theme(self) -> None:
-        self.dark = not self.dark
-        apply_theme(self.app, self.dark)
-        self.update_theme_button()
-        s = storage.load_settings()
-        s["theme"] = "dark" if self.dark else "light"
-        storage.save_settings(s)
-        if self.current_result:
-            self.show_result(self.current_result)
+        self.set_theme("light" if self.dark else "dark")
+
+    def on_system_scheme(self, *_args) -> None:
+        if self.theme == "system":
+            self._apply_dark(resolve_dark("system", self.app))
+
+    def sync_theme_controls(self) -> None:
+        org = self.settings.get("organization", "")
+        self.account_btn.set_identity(org)
+        self.account_menu.sync(org, self.theme)
+        for card_ in getattr(self, "theme_cards", []):
+            card_.setChecked(card_.key == self.theme)
+
+    def toggle_account_menu(self) -> None:
+        if self.account_menu.isVisible():
+            self.account_menu.close()
+            return
+        self.sync_theme_controls()
+        self.account_btn.setChecked(True)
+        self.account_menu.popup_above(self.account_btn)
+
+    def open_settings(self, section: str | None = None, reload: bool = True) -> None:
+        if reload:
+            self.load_settings_form()
+            self.load_report_options()
+            self.settings_msg.clear()
+        if section in self.settings_sections:
+            self.settings_nav.setCurrentRow(self.settings_sections.index(section))
+        d = self.settings_dialog
+        if not d.isVisible():
+            d.move(self.frameGeometry().center() - d.rect().center())
+        d.show()
+        d.raise_()
+        d.activateWindow()
+
+    def open_help(self) -> None:
+        readme = Path(__file__).resolve().parents[3] / "README.md"
+        if readme.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(readme)))
+        else:
+            self.info("Ajuda: corra 'footprint --help' na linha de comandos.")
+
+    def go_to(self, title: str) -> None:
+        self.tabs.setCurrentIndex(self.tabs.titles.index(title))
 
     def on_tab(self, index: int) -> None:
         name = self.tabs.tabText(index)
-        if name == "Resultados":
+        if name == "Início":
+            self.refresh_home()
+        elif name == "Resultados":
             self.refresh_results()
         elif name == "Agendamento":
             self.refresh_schedules()
+
+    # ------------------------------------------------------------- página inicial
+    def tab_home(self) -> QWidget:
+        w = QWidget()
+        outer = QVBoxLayout(w)
+        body = QWidget()
+        body.setMaximumWidth(1040)
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(0, 8, 0, 0)
+        lay.setSpacing(6)
+        self.home_hello = QLabel()
+        self.home_hello.setObjectName("homeHello")
+        lay.addWidget(self.home_hello)
+        ask = QLabel("Que domínio quer ver de fora?")
+        ask.setObjectName("homeAsk")
+        lay.addWidget(ask)
+        lay.addSpacing(10)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.home_target = QLineEdit()
+        self.home_target.setObjectName("homeTarget")
+        self.home_target.setPlaceholderText("exemplo.pt")
+        self.home_target.setAccessibleName("Domínio a analisar")
+        self.home_target.setMaximumWidth(560)
+        self.home_target.returnPressed.connect(self.home_scan)
+        self.home_target.textChanged.connect(lambda t: self.home_auth.set_targets(parse_targets(t)))
+        go = primary("Analisar")
+        go.setMinimumHeight(44)
+        go.clicked.connect(self.home_scan)
+        row.addWidget(self.home_target, 1)
+        row.addWidget(go)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.home_flow = hint("")
+        self.home_flow.setWordWrap(True)
+        lay.addWidget(self.home_flow)
+        self.home_auth = AuthCheck()
+        lay.addWidget(self.home_auth)
+        self.home_msg = hint("")
+        self.home_msg.setWordWrap(True)
+        self.home_msg.hide()
+        lay.addWidget(self.home_msg)
+        lay.addSpacing(18)
+
+        grid = QHBoxLayout()
+        grid.setSpacing(16)
+        rbox, rl = card("Últimas análises")
+        self.home_results_box = QVBoxLayout()
+        self.home_results_box.setSpacing(0)
+        rl.addLayout(self.home_results_box)
+        self.home_all = QPushButton("Ver todas as análises")
+        self.home_all.setObjectName("link")
+        self.home_all.setCursor(Qt.PointingHandCursor)
+        self.home_all.clicked.connect(lambda: self.go_to("Resultados"))
+        rl.addWidget(self.home_all, 0, Qt.AlignLeft)
+        grid.addWidget(rbox, 3, Qt.AlignTop)
+        right = QVBoxLayout()
+        right.setSpacing(16)
+        jbox, jl = card("A correr agora")
+        self.home_jobs_box = QVBoxLayout()
+        self.home_jobs_box.setSpacing(6)
+        jl.addLayout(self.home_jobs_box)
+        right.addWidget(jbox)
+        sbox, sl = card("Próximas rotinas")
+        self.home_sched_box = QVBoxLayout()
+        self.home_sched_box.setSpacing(8)
+        sl.addLayout(self.home_sched_box)
+        to_sched = QPushButton("Abrir Agendamento")
+        to_sched.setObjectName("link")
+        to_sched.setCursor(Qt.PointingHandCursor)
+        to_sched.clicked.connect(lambda: self.go_to("Agendamento"))
+        sl.addWidget(to_sched, 0, Qt.AlignLeft)
+        right.addWidget(sbox)
+        right.addStretch(1)
+        grid.addLayout(right, 2)
+        lay.addLayout(grid)
+        lay.addStretch(1)
+        outer.addWidget(body, 1)
+        self._home_jobs_key: Any = None
+        return scrollable(w)
+
+    @staticmethod
+    def _clear(layout: QVBoxLayout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()                 # sai já do ecrã; o deleteLater só corre no próximo ciclo
+                widget.deleteLater()
+
+    @staticmethod
+    def _empty(text: str) -> QLabel:
+        lab = QLabel(text)
+        lab.setObjectName("emptyState")
+        lab.setWordWrap(True)
+        lab.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        return lab
+
+    @staticmethod
+    def _when(stamp: str | None) -> str:
+        try:
+            moment = datetime.fromisoformat((stamp or "")[:19])
+        except ValueError:
+            return ""
+        days = (date.today() - moment.date()).days
+        if days == 0:
+            return "hoje, " + moment.strftime("%H:%M")
+        if days == 1:
+            return "ontem, " + moment.strftime("%H:%M")
+        if 1 < days < 7:
+            return f"há {days} dias"
+        return moment.strftime("%d/%m/%Y")
+
+    def _result_row(self, r: dict[str, Any]) -> QWidget:
+        full = storage.load_result(r["scan_id"]) or {}
+        counts = {k: 0 for k in SEV_POINTS}
+        for t in full.get("targets", []):
+            for k, v in (t.get("summary", {}).get("counts") or {}).items():
+                if k in counts:
+                    counts[k] += int(v or 0)
+        sev = "alta" if r["score"] >= 60 else "media" if r["score"] >= 25 else "baixa"
+        row = ClickableRow()
+        row.setAccessibleName(f"{', '.join(r['targets'])}: exposição {r['score']} de 100")
+        g = QGridLayout(row)
+        g.setContentsMargins(6, 10, 6, 10)
+        g.setHorizontalSpacing(14)
+        g.setVerticalSpacing(5)
+        title = _label(", ".join(r["targets"]) or r["scan_id"], "rowTitle")
+        title.setTextFormat(Qt.PlainText)
+        score = _label(f"{r['score']}/100", f"score_{sev}")
+        score.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        bar = ExposureBar()
+        bar.setFixedHeight(7)
+        bar.set_counts(counts)
+        _passive(bar)
+        meta = _label(f"{counts['alta']} alta, {counts['media']} média, {counts['baixa']} baixa", "rowMeta")
+        when = _label(self._when(r.get("started_at")) + (f"  (rotina {r['schedule']})" if r.get("schedule") else ""), "rowMeta")
+        when.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        g.addWidget(title, 0, 0)
+        g.addWidget(score, 0, 1)
+        g.addWidget(bar, 1, 0, 1, 2)
+        g.addWidget(meta, 2, 0)
+        g.addWidget(when, 2, 1)
+        g.setColumnStretch(0, 1)
+        row.clicked.connect(lambda sid=r["scan_id"]: self.open_result(sid))
+        return row
+
+    def refresh_home(self) -> None:
+        if not hasattr(self, "home_results_box"):
+            return
+        hour = datetime.now().hour
+        hello = "Bom dia" if 5 <= hour < 12 else "Boa tarde" if 12 <= hour < 20 else "Boa noite"
+        s = storage.load_settings()
+        org = (s.get("organization") or "").strip()
+        self.home_hello.setText(f"{hello}, {org}." if org else f"{hello}.")
+        default = s.get("default_flow", "completo")
+        label = all_flows().get(default, {}).get("label") or default
+        self.home_flow.setText(f"Usa o fluxo predefinido: {label}. Para vários domínios ou outro fluxo, use Analisar.")
+
+        self._clear(self.home_results_box)
+        rows = storage.list_results()
+        for r in rows[:5]:
+            self.home_results_box.addWidget(self._result_row(r))
+        if not rows:
+            self.home_results_box.addWidget(self._empty(
+                "Ainda não há análises. Escreva um domínio acima e clique em Analisar para ver o que ele expõe."))
+        self.home_all.setVisible(len(rows) > 0)
+
+        self._clear(self.home_sched_box)
+        nxt = scheduler.next_runs()
+        items = [i for i in storage.load_schedules() if i.get("enabled", True)]
+        items.sort(key=lambda i: nxt.get(i["id"]) or "9999")
+        for i in items[:3]:
+            box = QWidget()
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(0, 0, 0, 0)
+            bl.setSpacing(1)
+            name = QLabel(i["name"])
+            name.setObjectName("rowTitle")
+            name.setTextFormat(Qt.PlainText)
+            when = QLabel(f"{nxt.get(i['id']) or 'sem data marcada'}  ({describe(i)})")
+            when.setObjectName("rowMeta")
+            when.setWordWrap(True)
+            bl.addWidget(name)
+            bl.addWidget(when)
+            self.home_sched_box.addWidget(box)
+        if not items:
+            self.home_sched_box.addWidget(self._empty("Sem rotinas ativas. Em Agendamento pode marcar análises regulares."))
+        self._home_jobs_key = None
+        self.update_home_jobs(jobs.list())
+
+    def update_home_jobs(self, listing: list[dict[str, Any]]) -> None:
+        if not hasattr(self, "home_jobs_box"):
+            return
+        running = [j for j in listing if j["status"] == "a correr"]
+        key = [(j["id"], tuple(j.get("progress", {}).items())) for j in running]
+        if key == self._home_jobs_key:
+            return
+        self._home_jobs_key = key
+        self._clear(self.home_jobs_box)
+        for j in running:
+            box = QWidget()
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(0, 0, 0, 0)
+            bl.setSpacing(1)
+            name = QLabel(", ".join(j["targets"]))
+            name.setObjectName("rowTitle")
+            name.setTextFormat(Qt.PlainText)
+            progress = list(j.get("progress", {}).values())
+            step = QLabel(progress[-1] if progress else "A começar…")
+            step.setObjectName("rowMeta")
+            step.setWordWrap(True)
+            bl.addWidget(name)
+            bl.addWidget(step)
+            self.home_jobs_box.addWidget(box)
+        if not running:
+            self.home_jobs_box.addWidget(self._empty("Nada a correr. As análises que iniciar aparecem aqui."))
+
+    def home_scan(self) -> None:
+        targets = parse_targets(self.home_target.text())
+        self.home_msg.show()
+        if not targets:
+            self.home_msg.setText("Escreva um domínio, por exemplo exemplo.pt.")
+            return
+        if not self.home_auth.ok():
+            self.home_msg.setText("Marque primeiro a confirmação de autorização para este domínio.")
+            return
+        self.home_auth.remember()
+        try:
+            jobs.start(config_for(targets))
+        except ValueError as exc:
+            self.home_msg.setText(str(exc))
+            return
+        self.home_target.clear()
+        self.home_msg.setText(f"Análise de {', '.join(targets)} iniciada. O progresso aparece em A correr agora.")
+        self.poll_jobs()
 
     # --------------------------------------------------------------- analisar
     def tab_scan(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         box, b = card("Nova análise")
-        b.addWidget(hint("Indique os sites ou domínios da sua organização, um por linha. A análise corre em segundo plano; pode continuar a usar a aplicação."))
+        b.addWidget(QLabel("Sites ou domínios, um por linha:"))
         self.scan_targets = QPlainTextEdit()
         self.scan_targets.setPlaceholderText("exemplo.pt\nloja.exemplo.pt")
-        self.scan_targets.setMaximumHeight(110)
+        self.scan_targets.setMaximumHeight(96)
+        self.scan_targets.setMaximumWidth(FORM_FIELD_MAX)
+        self.scan_targets.textChanged.connect(lambda: self.scan_auth.set_targets(parse_targets(self.scan_targets.toPlainText())))
         b.addWidget(self.scan_targets)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Fluxo de procura:"))
-        self.scan_flow = QComboBox()
-        self.scan_flow.currentIndexChanged.connect(self.update_flow_hint)
-        row.addWidget(self.scan_flow, 1)
-        b.addLayout(row)
-        self.scan_flow_hint = hint("")
-        b.addWidget(self.scan_flow_hint)
-        self.scan_auth = QCheckBox(AUTH_TEXT)
+        b.addSpacing(6)
+        b.addWidget(QLabel("Fluxo de procura:"))
+        self.flow_cards_host = QWidget()
+        self.flow_cards = QGridLayout(self.flow_cards_host)
+        self.flow_cards.setContentsMargins(0, 0, 0, 0)
+        self.flow_cards.setSpacing(10)
+        self.flow_card_widgets: dict[str, OptionCard] = {}
+        b.addWidget(self.flow_cards_host)
+        manage = QPushButton("Gerir fluxos de procura")
+        manage.setObjectName("link")
+        manage.setCursor(Qt.PointingHandCursor)
+        manage.clicked.connect(lambda: self.go_to("Fluxos de procura"))
+        b.addWidget(manage, 0, Qt.AlignLeft)
+        b.addSpacing(4)
+        self.scan_auth = AuthCheck()
         b.addWidget(self.scan_auth)
+        self.scan_msg = InlineMessage()
+        b.addWidget(self.scan_msg)
         go = primary("Iniciar análise")
         go.clicked.connect(self.start_scan)
         r2 = QHBoxLayout()
@@ -987,30 +2262,62 @@ class MainWindow(QMainWindow):
         lay.addWidget(box)
 
         jbox, j = card("Em segundo plano")
-        self.jobs_table = make_table(["Início", "Alvos", "Estado", "Progresso"])
+        self.jobs_table = make_table(["Início", "Alvos", "Estado", "Passo atual"])
         self.jobs_table.doubleClicked.connect(self.open_job_result)
-        j.addWidget(self.jobs_table)
-        open_btn = QPushButton("Ver resultado")
-        open_btn.clicked.connect(self.open_job_result)
+        self.jobs_table.itemSelectionChanged.connect(self.update_job_buttons)
+        self.jobs_empty = QLabel("Ainda não correu nenhuma análise nesta sessão. Indique um site ou domínio acima e "
+                                 "clique em Iniciar análise; o progresso aparece aqui.")
+        self.jobs_empty.setObjectName("emptyState")
+        self.jobs_empty.setWordWrap(True)
+        self.jobs_empty.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        j.addWidget(self.jobs_empty, 1)
+        j.addWidget(self.jobs_table, 1)
+        self.jobs_open_btn = QPushButton("Ver resultado")
+        self.jobs_open_btn.clicked.connect(self.open_job_result)
         r3 = QHBoxLayout()
-        r3.addWidget(open_btn)
+        r3.addWidget(self.jobs_open_btn)
         r3.addStretch(1)
         j.addLayout(r3)
         lay.addWidget(jbox, 1)
-        return w
+        return scrollable(w)
 
-    def update_flow_hint(self) -> None:
-        f = all_flows().get(self.scan_flow.currentData() or "", {})
-        self.scan_flow_hint.setText((f.get("description") or "") + "  Passos: " + ", ".join(f.get("modules", [])))
+    def selected_flow(self) -> str:
+        return next((k for k, c in self.flow_card_widgets.items() if c.isChecked()),
+                    storage.load_settings().get("default_flow", "completo"))
+
+    def pick_flow(self, key: str) -> None:
+        for k, c in self.flow_card_widgets.items():
+            c.setChecked(k == key)
+
+    def _rebuild_flow_cards(self, flows: dict[str, Any], default: str) -> None:
+        keep = self.selected_flow() if self.flow_card_widgets else default
+        while self.flow_cards.count():
+            item = self.flow_cards.takeAt(0)
+            if item.widget() is not None:
+                item.widget().hide()
+                item.widget().deleteLater()
+        self.flow_card_widgets = {}
+        for i, (key, f) in enumerate(flows.items()):
+            steps = ", ".join(STEP_NAMES.get(m, m) for m in f.get("modules", []))
+            intrusive = "ports" in f.get("modules", [])
+            card_ = OptionCard(key, f.get("label", key), (f.get("description") or "").strip(),
+                               ("Predefinido. " if key == default else "") + f"Passos: {steps}.",
+                               "Manda pacotes aos IPs encontrados (análise de portas)." if intrusive
+                               else "Só observa: não faz varrimento de portas.", warn=intrusive)
+            card_.clicked.connect(lambda _=False, k=key: self.pick_flow(k))
+            self.flow_cards.addWidget(card_, i // 2, i % 2)
+            self.flow_card_widgets[key] = card_
+        self.pick_flow(keep if keep in flows else default)
 
     def start_scan(self) -> None:
         targets = parse_targets(self.scan_targets.toPlainText())
         if not targets:
-            return self.error("Indique pelo menos um alvo.")
-        if not self.scan_auth.isChecked():
-            return self.error("Confirme que tem autorização para analisar estes alvos.")
-        jobs.start(config_for(targets, self.scan_flow.currentData()))
-        self.info("Análise iniciada em segundo plano.")
+            return self.scan_msg.error("Escreva pelo menos um site ou domínio, por exemplo exemplo.pt.")
+        if not self.scan_auth.ok():
+            return self.scan_msg.error("Marque a confirmação de autorização para estes domínios.")
+        self.scan_auth.remember()
+        jobs.start(config_for(targets, self.selected_flow()))
+        self.scan_msg.ok(f"Análise de {', '.join(targets)} iniciada. O progresso aparece em baixo.")
         self.poll_jobs()
 
     def poll_jobs(self) -> None:
@@ -1022,7 +2329,7 @@ class MainWindow(QMainWindow):
             if j.get("error"):
                 state += f": {j['error']}"
             mail = j.get("email")
-            detail = "; ".join(f"{t}: {m}" for t, m in j["progress"].items()) if running else (
+            detail = "\n".join(f"{t}: {m}" for t, m in j["progress"].items()) if running else (
                 ("Relatório enviado por e-mail." if mail["sent"] else f"E-mail falhou: {mail['error']}") if mail else "")
             if j.get("schedule"):
                 detail = f"[rotina: {j['schedule']}] " + detail
@@ -1033,12 +2340,20 @@ class MainWindow(QMainWindow):
                 self.notify("Análise terminada" if j["status"] == "concluida" else "Análise falhou", ", ".join(j["targets"]))
                 self.refresh_results()
                 self.refresh_schedules()
+                self.refresh_home()
+        self.update_home_jobs(listing)
         if rows != getattr(self, "_jobs_rows", None):
             self._jobs_rows = rows
             current = self.jobs_table.currentRow()
             fill(self.jobs_table, rows, keys)
             if current >= 0:
                 self.jobs_table.selectRow(current)
+            self.jobs_empty.setVisible(not rows)
+            self.jobs_table.setVisible(bool(rows))
+            self.update_job_buttons()
+
+    def update_job_buttons(self) -> None:
+        self.jobs_open_btn.setEnabled(bool(selected_key(self.jobs_table)))
 
     def open_job_result(self) -> None:
         scan_id = selected_key(self.jobs_table)
@@ -1049,101 +2364,138 @@ class MainWindow(QMainWindow):
     def tab_flows(self) -> QWidget:
         w = QWidget()
         lay = QHBoxLayout(w)
-        left, l = card("Fluxos de procura")
-        l.addWidget(hint("Um fluxo define os passos de cada análise. O predefinido é usado quando não escolhe outro."))
+        left, l = card("Fluxos")
         self.flow_list = QListWidget()
         self.flow_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.flow_list.setWordWrap(True)
         self.flow_list.currentItemChanged.connect(self.load_flow_form)
         l.addWidget(self.flow_list, 1)
-        row = QHBoxLayout()
-        for text, slot in (("Tornar predefinido", self.set_default_flow), ("Novo", self.new_flow), ("Apagar", self.delete_flow)):
-            btn = danger(text) if text == "Apagar" else QPushButton(text)
-            btn.clicked.connect(slot)
-            row.addWidget(btn)
-        l.addLayout(row)
-        left.setMaximumWidth(460)          # a lista não precisa de mais; o espaço vai para o editor
-        lay.addWidget(left, 2)
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        new_btn = QPushButton("Novo fluxo")
+        new_btn.clicked.connect(self.new_flow)
+        self.flow_dup_btn = QPushButton("Duplicar")
+        self.flow_dup_btn.clicked.connect(self.duplicate_flow)
+        self.flow_default_btn = QPushButton("Tornar predefinido")
+        self.flow_default_btn.clicked.connect(self.set_default_flow)
+        self.flow_delete_btn = danger("Apagar")
+        self.flow_delete_btn.clicked.connect(self.delete_flow)
+        grid.addWidget(new_btn, 0, 0)
+        grid.addWidget(self.flow_dup_btn, 0, 1)
+        grid.addWidget(self.flow_default_btn, 1, 0)
+        grid.addWidget(self.flow_delete_btn, 1, 1)
+        l.addLayout(grid)
+        left.setMaximumWidth(290)
+        lay.addWidget(left, 1)
 
-        right, r = card("Editar fluxo")
+        right, r_outer = card()
+        self.flow_title = QLabel("Editar fluxo")
+        self.flow_title.setObjectName("cardTitle")
+        r_outer.addWidget(self.flow_title)
+        self.flow_note = hint("")
+        r_outer.addWidget(self.flow_note)
+        self.flow_editor = QWidget()
+        r = QVBoxLayout(self.flow_editor)
+        r.setContentsMargins(0, 0, 0, 0)
+        r.setSpacing(8)
+        r_outer.addWidget(self.flow_editor)
         form = QFormLayout()
-        self.flow_key = QLineEdit()
-        self.flow_key.setPlaceholderText("o-meu-fluxo (minúsculas, números e hífenes)")
         self.flow_label = QLineEdit()
-        form.addRow("Identificador:", self.flow_key)
+        self.flow_label.setPlaceholderText("Por exemplo: Site da loja, semanal")
         form.addRow("Nome:", self.flow_label)
         r.addLayout(form)
-        r.addWidget(QLabel("Passos:"))
+        self.flow_editing_key: str | None = None
         self.flow_mods: dict[str, QCheckBox] = {}
-        steps = QGridLayout()
-        steps.setColumnStretch(1, 1)
-        steps.setVerticalSpacing(8)
-        steps.setHorizontalSpacing(14)
-        for row_i, (key, desc) in enumerate(MODULES.items()):
-            cb = QCheckBox(key)
-            cb.setChecked(True)
-            cb.setMinimumHeight(cb.sizeHint().height() + 4)
-            cb.setMinimumWidth(cb.sizeHint().width() + 6)
-            self.flow_mods[key] = cb
-            steps.addWidget(cb, row_i, 0, Qt.AlignTop)
-            label = hint(desc)
-            label.setMinimumWidth(120)
-            label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
-            steps.addWidget(label, row_i, 1, Qt.AlignVCenter)
-        r.addLayout(steps)
-        form2 = QFormLayout()
-        self.flow_depth = QSpinBox()
-        self.flow_depth.setMaximumWidth(140)
-        self.flow_depth.setRange(0, 5)
-        self.flow_pages = QSpinBox()
-        self.flow_pages.setMaximumWidth(140)
-        self.flow_pages.setRange(1, 500)
-        self.flow_js = QCheckBox("Renderizar JavaScript no crawler")
-        self.flow_js.setToolTip("Mais lento; requer o Playwright instalado.")
-        form2.addRow("Profundidade do crawler:", self.flow_depth)
-        form2.addRow("Máximo de páginas:", self.flow_pages)
-        r.addLayout(form2)
-        r.addWidget(self.flow_js)
-        self.flow_ports_box = QGroupBox("Análise de IP (varrimento de portas)")
-        self.flow_ports_box.setEnabled(False)
+        groups = (("Site", ("http", "tech", "source", "urls", "crawler", "active")),
+                  ("Infraestrutura", ("dns",)),
+                  ("Análise de IP (intrusiva)", ("ports",)))
+        grouped = [k for _, keys in groups for k in keys]
+        groups += (("Outros", tuple(k for k in MODULES if k not in grouped)),)
+        for title, keys in groups:
+            keys = [k for k in keys if k in MODULES]
+            if not keys:
+                continue
+            head = QLabel(title)
+            head.setObjectName("groupTitle")
+            r.addWidget(head)
+            steps = QGridLayout()
+            steps.setColumnStretch(1, 1)
+            steps.setVerticalSpacing(6)
+            steps.setHorizontalSpacing(14)
+            for row_i, key in enumerate(keys):
+                cb = QCheckBox(STEP_NAMES.get(key, key))
+                cb.setToolTip(f"Identificador do passo: {key}")
+                cb.setChecked(True)
+                cb.setMinimumHeight(cb.sizeHint().height() + 4)
+                cb.setMinimumWidth(cb.sizeHint().width() + 6)
+                self.flow_mods[key] = cb
+                steps.addWidget(cb, row_i, 0, Qt.AlignTop)
+                label = hint("Varrimento de portas (nmap) sobre os IPs encontrados." if key == "ports" else MODULES[key])
+                label.setMinimumWidth(120)
+                label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+                steps.addWidget(label, row_i, 1, Qt.AlignVCenter)
+            r.addLayout(steps)
+            if "crawler" in keys:
+                self.flow_crawler_box = QWidget()
+                cl = QFormLayout(self.flow_crawler_box)
+                cl.setContentsMargins(26, 2, 0, 4)
+                self.flow_depth = QSpinBox()
+                self.flow_depth.setMaximumWidth(140)
+                self.flow_depth.setRange(0, 5)
+                self.flow_depth.setSuffix(" níveis")
+                self.flow_pages = QSpinBox()
+                self.flow_pages.setMaximumWidth(140)
+                self.flow_pages.setRange(1, 500)
+                self.flow_pages.setSuffix(" páginas")
+                self.flow_js = QCheckBox("Executar o JavaScript das páginas (mais lento; precisa do Playwright)")
+                cl.addRow("Profundidade:", self.flow_depth)
+                cl.addRow("Máximo:", self.flow_pages)
+                cl.addRow(self.flow_js)
+                r.addWidget(self.flow_crawler_box)
+                self.flow_mods["crawler"].toggled.connect(self.flow_crawler_box.setVisible)
+        self.flow_ports_box = QWidget()
         pb = QVBoxLayout(self.flow_ports_box)
-        pb.addWidget(hint("Corre depois do resto, sobre os IPs encontrados por http/DNS. É mais intrusivo: manda pacotes ao alvo."))
+        pb.setContentsMargins(26, 2, 0, 4)
+        pb.addWidget(hint("Corre no fim, sobre os IPs encontrados pelos outros passos. Manda pacotes ao alvo."))
         self.flow_ports = PortScanFieldSet()
         pb.addWidget(self.flow_ports)
         r.addWidget(self.flow_ports_box)
-        self.flow_mods["ports"].toggled.connect(self.flow_ports_box.setEnabled)
-        self.flow_note = hint("")
-        r.addWidget(self.flow_note)
+        self.flow_mods["ports"].toggled.connect(self._toggle_flow_ports)
+        self.flow_msg = InlineMessage()
+        r.addWidget(self.flow_msg)
         save = primary("Guardar fluxo")
         save.clicked.connect(self.save_flow)
         rr = QHBoxLayout()
         rr.addWidget(save)
         rr.addStretch(1)
         r.addLayout(rr)
-        r.addStretch(1)
-        # O editor é comprido (opções da análise de IP): desliza na vertical, nunca na horizontal.
+        r_outer.addStretch(1)
         right_scroll = scrollable(right)
         right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         lay.addWidget(right_scroll, 3)
         return w
 
+    def _toggle_flow_ports(self, on: bool) -> None:
+        self.flow_ports_box.setVisible(on)
+        self.flow_ports_box.setEnabled(on)
+
     def refresh_flows(self, select: str | None = None) -> None:
         flows = all_flows()
         default = storage.load_settings().get("default_flow", "completo")
         select = select or default
-        for combo in (self.scan_flow, self.sched_flow):
+        self._rebuild_flow_cards(flows, default)
+        for combo in (self.sched_flow,):
             combo.blockSignals(True)
             combo.clear()
             for key, f in flows.items():
-                combo.addItem(f.get("label", key) + (" (predefinido)" if key == default else ""), key)
+                combo.addItem(f.get("label", key) + (", predefinido" if key == default else ""), key)
             combo.setCurrentIndex(max(0, combo.findData(default)))
             combo.blockSignals(False)
-        self.update_flow_hint()
         self.flow_list.blockSignals(True)
         self.flow_list.clear()
         for key, f in flows.items():
             tags = [t for t, on in (("predefinido", key == default), ("de origem", f.get("builtin"))) if on]
-            item = QListWidgetItem(f.get("label", key) + ("\n" + " · ".join(tags) if tags else "\ncriado por si"))
+            item = QListWidgetItem(f.get("label", key) + ("\n" + ", ".join(tags) if tags else "\ncriado por si"))
             item.setData(Qt.UserRole, key)
             self.flow_list.addItem(item)
             if key == select:
@@ -1158,44 +2510,91 @@ class MainWindow(QMainWindow):
         key = item.data(Qt.UserRole)
         f = all_flows()[key]
         builtin = bool(f.get("builtin"))
-        self.flow_key.setText(key + "-2" if builtin else key)
-        self.flow_label.setText(f.get("label", key) + (" (cópia)" if builtin else ""))
+        default = storage.load_settings().get("default_flow", "completo")
+        self.flow_editing_key = None if builtin else key
+        self.flow_title.setText(f.get("label", key))
+        self.flow_label.setText(f.get("label", key))
+        self.flow_label.setToolTip(f"Identificador interno: {key}")
         for m, cb in self.flow_mods.items():
             cb.setChecked(m in f["modules"])
         self.flow_depth.setValue(int(f.get("crawl_depth", 2)))
         self.flow_pages.setValue(int(f.get("crawl_max_pages", 40)))
         self.flow_js.setChecked(bool(f.get("render_js")))
+        self.flow_crawler_box.setVisible("crawler" in f["modules"])
         self.flow_ports.set_values(f.get("port_scan") or {})
-        self.flow_ports_box.setEnabled("ports" in f["modules"])
-        self.flow_note.setText("Os fluxos de origem não podem ser alterados; ao guardar cria uma cópia com o identificador acima."
-                               if builtin else "")
+        self._toggle_flow_ports("ports" in f["modules"])
+        self.flow_editor.setEnabled(not builtin)
+        self.flow_delete_btn.setEnabled(not builtin)
+        self.flow_default_btn.setEnabled(key != default)
+        self.flow_dup_btn.setEnabled(True)
+        self.flow_msg.clear()
+        self.flow_note.setText("Este fluxo vem com a aplicação e não se altera. Para o mudar, use Duplicar: fica uma cópia "
+                               "editável." if builtin else "")
+        self.flow_note.setVisible(builtin)
 
     def new_flow(self) -> None:
+        self.flow_list.blockSignals(True)
         self.flow_list.setCurrentItem(None)
-        self.flow_key.setText("")
+        self.flow_list.blockSignals(False)
         self.flow_label.setText("")
-        self.flow_note.setText("")
-        self.flow_key.setFocus()
+        self.flow_title.setText("Fluxo novo")
+        self._edit_unsaved_flow()
+
+    def duplicate_flow(self) -> None:
+        item = self.flow_list.currentItem()
+        if not item:
+            return self.flow_msg.error("Escolha na lista o fluxo a duplicar.")
+        label = all_flows()[item.data(Qt.UserRole)].get("label", item.data(Qt.UserRole))
+        self.flow_list.blockSignals(True)
+        self.flow_list.setCurrentItem(None)
+        self.flow_list.blockSignals(False)
+        self.flow_label.setText(f"{label} (cópia)")
+        self.flow_title.setText(f"Cópia de {label}")
+        self._edit_unsaved_flow()
+
+    def _edit_unsaved_flow(self) -> None:
+        self.flow_editing_key = None
+        self.flow_editor.setEnabled(True)
+        self.flow_delete_btn.setEnabled(False)
+        self.flow_default_btn.setEnabled(False)
+        self.flow_dup_btn.setEnabled(False)
+        self.flow_msg.clear()
+        self.flow_note.setText("Ainda não está guardado. Dê-lhe um nome, escolha os passos e clique em Guardar fluxo.")
+        self.flow_note.setVisible(True)
+        self.flow_label.setFocus()
+        self.flow_label.selectAll()
+
+    @staticmethod
+    def flow_key_for(name: str, taken: set[str]) -> str:
+        """Identificador a partir do nome: 'Site da Loja!' -> 'site-da-loja' (único, até 30 caracteres)."""
+        import re
+        import unicodedata
+        base = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+        base = re.sub(r"[^a-z0-9]+", "-", base).strip("-")[:30].strip("-") or "fluxo"
+        key, n = base, 2
+        while key in taken:
+            suffix = f"-{n}"
+            key, n = base[:30 - len(suffix)] + suffix, n + 1
+        return key
 
     def save_flow(self) -> None:
-        import re
-        key = self.flow_key.text().strip()
-        if not re.fullmatch(r"[a-z0-9-]{1,30}", key):
-            return self.error("O identificador só pode ter letras minúsculas, números e hífenes.")
-        if all_flows().get(key, {}).get("builtin"):
-            return self.error("Esse identificador pertence a um fluxo de origem; escolha outro.")
+        name = self.flow_label.text().strip()
+        if not name:
+            return self.flow_msg.error("Dê um nome ao fluxo, por exemplo: Site da loja, semanal.")
         modules = [m for m, cb in self.flow_mods.items() if cb.isChecked()]
         if not modules:
-            return self.error("Escolha pelo menos um passo.")
+            return self.flow_msg.error("Escolha pelo menos um passo.")
+        flows = all_flows()
+        key = self.flow_editing_key or self.flow_key_for(name, set(flows))
         s = storage.load_settings()
         port_scan = self.flow_ports.values()
         port_scan.enabled = "ports" in modules
-        s["flows"][key] = {"label": self.flow_label.text().strip() or key, "description": "", "modules": modules,
+        s["flows"][key] = {"label": name, "description": "", "modules": modules,
                            "crawl_depth": self.flow_depth.value(), "crawl_max_pages": self.flow_pages.value(),
                            "render_js": self.flow_js.isChecked(), "port_scan": asdict(port_scan)}
         storage.save_settings(s)
         self.refresh_flows(key)
-        self.info("Fluxo guardado.")
+        self.flow_msg.ok(f"Fluxo “{name}” guardado. Já aparece em Analisar e no Agendamento.")
 
     def set_default_flow(self) -> None:
         item = self.flow_list.currentItem()
@@ -1204,15 +2603,18 @@ class MainWindow(QMainWindow):
             s["default_flow"] = item.data(Qt.UserRole)
             storage.save_settings(s)
             self.refresh_flows(item.data(Qt.UserRole))
+            self.flow_msg.ok("Passa a ser o fluxo usado quando não escolhe outro.")
 
     def delete_flow(self) -> None:
         item = self.flow_list.currentItem()
         if not item:
             return
         key = item.data(Qt.UserRole)
-        if all_flows()[key].get("builtin"):
-            return self.error("Os fluxos de origem não podem ser apagados.")
-        if QMessageBox.question(self, "Footprinting Helper", f"Apagar o fluxo '{key}'?") == QMessageBox.Yes:
+        f = all_flows()[key]
+        if f.get("builtin"):
+            return
+        if confirm(self, f"Apagar o fluxo “{f.get('label', key)}”?",
+                   "As rotinas que o usam passam a usar o fluxo Completo.", "Apagar fluxo"):
             s = storage.load_settings()
             s["flows"].pop(key, None)
             if s.get("default_flow") == key:
@@ -1226,7 +2628,7 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(w)
         box, b = card("Agendar uma análise")
         b.addWidget(hint("As rotinas correm enquanto a aplicação estiver aberta, mesmo com a janela fechada (fica na bandeja do sistema). "
-                         "No fim é gerado o relatório, e enviado por e-mail se o tiver ativado no separador Relatório."))
+                         "No fim é gerado o relatório, e enviado por e-mail se o tiver ativado nas Definições."))
         form = QFormLayout()
         self.sched_name = QLineEdit()
         self.sched_name.setPlaceholderText("Análise semanal")
@@ -1243,11 +2645,12 @@ class MainWindow(QMainWindow):
         self.sched_time.setMaximumWidth(140)
         self.sched_date = QDateEdit(date.today())
         self.sched_date.setCalendarPopup(True)
-        self.sched_date.setDisplayFormat("yyyy-MM-dd")
+        self.sched_date.setDisplayFormat("dd/MM/yyyy")
         self.sched_date.setMaximumWidth(180)
         self.sched_day = QSpinBox()
         self.sched_day.setMaximumWidth(140)
         self.sched_day.setRange(1, 28)
+        self.sched_day.setToolTip("De 1 a 28, para existir em todos os meses.")
         days = QWidget()
         dl = QHBoxLayout(days)
         dl.setContentsMargins(0, 0, 0, 0)
@@ -1269,8 +2672,20 @@ class MainWindow(QMainWindow):
         form.addRow("Hora:", self.sched_time)
         self.sched_form = form
         b.addLayout(form)
-        self.sched_auth = QCheckBox("Confirmo que tenho autorização para analisar estes sistemas de forma recorrente.")
+        self.sched_preview = QLabel()
+        self.sched_preview.setObjectName("detailTitle")
+        self.sched_preview.setWordWrap(True)
+        b.addWidget(self.sched_preview)
+        self.sched_auth = AuthCheck("Confirmo que tenho autorização para analisar estes sistemas de forma recorrente.")
         b.addWidget(self.sched_auth)
+        self.sched_msg = InlineMessage()
+        b.addWidget(self.sched_msg)
+        for sig in (self.sched_name.textChanged, self.sched_targets.textChanged, self.sched_flow.currentIndexChanged,
+                    self.sched_kind.currentIndexChanged, self.sched_time.timeChanged, self.sched_date.dateChanged,
+                    self.sched_day.valueChanged):
+            sig.connect(self.update_sched_preview)
+        for cb in self.sched_days:
+            cb.toggled.connect(self.update_sched_preview)
         save = primary("Guardar rotina")
         save.clicked.connect(self.save_schedule)
         r = QHBoxLayout()
@@ -1281,17 +2696,55 @@ class MainWindow(QMainWindow):
 
         lbox, l = card("Rotinas")
         self.sched_table = make_table(["Rotina", "Alvos", "Quando", "Próxima", "Última", "Estado"], stretch=1)
+        self.sched_table.itemSelectionChanged.connect(self.update_sched_buttons)
+        self.sched_empty = QLabel("Ainda não há rotinas. Preencha o formulário acima para analisar os seus domínios com regularidade.")
+        self.sched_empty.setObjectName("emptyState")
+        self.sched_empty.setWordWrap(True)
+        l.addWidget(self.sched_empty)
         l.addWidget(self.sched_table)
         row = QHBoxLayout()
-        for text, slot in (("Correr agora", self.run_schedule_now), ("Pausar / retomar", self.toggle_schedule), ("Apagar", self.delete_schedule)):
-            btn = danger(text) if text == "Apagar" else QPushButton(text)
-            btn.clicked.connect(slot)
+        self.sched_run_btn = QPushButton("Correr agora")
+        self.sched_run_btn.clicked.connect(self.run_schedule_now)
+        self.sched_toggle_btn = QPushButton("Pausar")
+        self.sched_toggle_btn.clicked.connect(self.toggle_schedule)
+        self.sched_delete_btn = danger("Apagar")
+        self.sched_delete_btn.clicked.connect(self.delete_schedule)
+        for btn in (self.sched_run_btn, self.sched_toggle_btn, self.sched_delete_btn):
             row.addWidget(btn)
         row.addStretch(1)
         l.addLayout(row)
         lay.addWidget(lbox, 1)
         self.update_sched_form()
-        return w
+        self.update_sched_buttons()
+        return scrollable(w)
+
+    def _sched_draft(self) -> dict[str, Any]:
+        return {"name": self.sched_name.text().strip(), "targets": parse_targets(self.sched_targets.toPlainText()),
+                "flow": self.sched_flow.currentData(), "kind": self.sched_kind.currentData(),
+                "time": self.sched_time.time().toString("HH:mm"), "date": self.sched_date.date().toString("yyyy-MM-dd"),
+                "day": self.sched_day.value(), "weekdays": [i for i, cb in enumerate(self.sched_days) if cb.isChecked()]}
+
+    def update_sched_preview(self, *_args) -> None:
+        draft = self._sched_draft()
+        self.sched_auth.set_targets(draft["targets"])
+        try:
+            item = validate(draft)
+        except ValueError as exc:
+            self.sched_preview.setText("")
+            self.sched_preview.setToolTip(str(exc))
+            return
+        when = describe(item)
+        if item["kind"] == "once":
+            when = when.replace(item["date"], self.sched_date.date().toString("dd/MM/yyyy"))
+        flow = self.sched_flow.currentText().replace(", predefinido", "")
+        self.sched_preview.setText(f"Corre {when}, sobre {', '.join(item['targets'])}, com o fluxo {flow}.")
+
+    def update_sched_buttons(self) -> None:
+        sid = selected_key(self.sched_table)
+        item = next((i for i in storage.load_schedules() if i["id"] == sid), None) if sid else None
+        for btn in (self.sched_run_btn, self.sched_toggle_btn, self.sched_delete_btn):
+            btn.setEnabled(item is not None)
+        self.sched_toggle_btn.setText("Retomar" if item and not item.get("enabled", True) else "Pausar")
 
     def update_sched_form(self) -> None:
         kind = self.sched_kind.currentData()
@@ -1299,39 +2752,40 @@ class MainWindow(QMainWindow):
             self.sched_form.setRowVisible(widget, visible)
 
     def save_schedule(self) -> None:
-        if not self.sched_auth.isChecked():
-            return self.error("Confirme que tem autorização para analisar estes alvos.")
-        item = {"name": self.sched_name.text().strip(), "targets": parse_targets(self.sched_targets.toPlainText()),
-                "flow": self.sched_flow.currentData(), "kind": self.sched_kind.currentData(),
-                "time": self.sched_time.time().toString("HH:mm"), "date": self.sched_date.date().toString("yyyy-MM-dd"),
-                "day": self.sched_day.value(), "weekdays": [i for i, cb in enumerate(self.sched_days) if cb.isChecked()]}
+        draft = self._sched_draft()
         try:
-            saved = storage.upsert_schedule(validate(item))
+            item = validate(draft)
         except ValueError as exc:
-            return self.error(str(exc))
+            return self.sched_msg.error(str(exc))
+        if not self.sched_auth.ok():
+            return self.sched_msg.error("Marque a confirmação de autorização para estes alvos.")
+        self.sched_auth.remember()
+        saved = storage.upsert_schedule(item)
         scheduler.reload()
         self.refresh_schedules()
-        self.info(f"Rotina guardada: {describe(saved)}.")
+        self.refresh_home()
+        self.sched_msg.ok(f"Rotina “{saved['name']}” guardada: corre {describe(saved)}.")
 
     def refresh_schedules(self) -> None:
         nxt = scheduler.next_runs()
         items = storage.load_schedules()
-        fill(self.sched_table, [[i["name"], ", ".join(i["targets"]) + f"  (fluxo {i.get('flow')})", describe(i),
-                                 nxt.get(i["id"]) or "-", (i.get("last_run") or "-").replace("T", " "),
+        flows = all_flows()
+        fill(self.sched_table, [[i["name"], ", ".join(i["targets"]) + f"\nfluxo {flows.get(i.get('flow'), {}).get('label', i.get('flow'))}",
+                                 describe(i), nxt.get(i["id"]) or "-", (i.get("last_run") or "-").replace("T", " "),
                                  "Ativa" if i.get("enabled", True) else "Em pausa"] for i in items], [i["id"] for i in items])
+        self.sched_empty.setVisible(not items)
+        self.sched_table.setVisible(bool(items))
+        self.update_sched_buttons()
 
     def _schedule(self) -> dict[str, Any] | None:
         sid = selected_key(self.sched_table)
-        item = next((i for i in storage.load_schedules() if i["id"] == sid), None)
-        if not item:
-            self.error("Selecione uma rotina na lista.")
-        return item
+        return next((i for i in storage.load_schedules() if i["id"] == sid), None)
 
     def run_schedule_now(self) -> None:
         item = self._schedule()
         if item:
             run_schedule(item["id"])
-            self.tabs.setCurrentIndex(0)
+            self.go_to("Analisar")
             self.poll_jobs()
 
     def toggle_schedule(self) -> None:
@@ -1344,27 +2798,41 @@ class MainWindow(QMainWindow):
 
     def delete_schedule(self) -> None:
         item = self._schedule()
-        if item and QMessageBox.question(self, "Footprinting Helper", f"Apagar a rotina '{item['name']}'?") == QMessageBox.Yes:
+        if item and confirm(self, f"Apagar a rotina “{item['name']}”?", "As análises já feitas continuam nos Resultados.",
+                            "Apagar rotina"):
             storage.delete_schedule(item["id"])
             scheduler.reload()
             self.refresh_schedules()
+            self.refresh_home()
 
     # --------------------------------------------------------------- relatório
-    def tab_report(self) -> QWidget:
-        w = QWidget()
-        lay = QVBoxLayout(w)
+    def report_cards(self) -> tuple[QFrame, QFrame]:
+        """Opções do relatório (página Relatórios das Definições) e envio automático (página E-mail)."""
         box, b = card("O que entra no relatório")
-        b.addWidget(hint("Estas escolhas aplicam-se a todos os relatórios: os das análises manuais, os das rotinas e os que guarda a partir dos Resultados."))
+        b.addWidget(hint("Aplica-se a todos os relatórios: análises manuais, rotinas e os que guarda a partir dos Resultados."))
         self.rep_sections: dict[str, QCheckBox] = {}
-        for key, desc in REPORT_SECTIONS.items():
-            cb = QCheckBox(desc)
-            self.rep_sections[key] = cb
-            b.addWidget(cb)
+        groups = (("Enquadramento", ("resumo", "metodologia")),
+                  ("Site", ("http", "seguranca", "tech", "source", "urls", "crawler", "active")),
+                  ("Infraestrutura", ("dns", "ports", "vulns")))
+        grouped = [k for _, keys in groups for k in keys]
+        groups += (("Outras", tuple(k for k in REPORT_SECTIONS if k not in grouped)),)   # secções futuras
+        for title, keys in groups:
+            keys = [k for k in keys if k in REPORT_SECTIONS]
+            if not keys:
+                continue
+            head = QLabel(title)
+            head.setObjectName("groupTitle")
+            b.addWidget(head)
+            for key in keys:
+                cb = QCheckBox(REPORT_SECTIONS[key])
+                self.rep_sections[key] = cb
+                b.addWidget(cb)
+        b.addSpacing(6)
         form = QFormLayout()
         self.rep_sev = QComboBox()
         for key, label in (("baixa", "Todos (alta, média e baixa)"), ("media", "Média e alta"), ("alta", "Só alta")):
             self.rep_sev.addItem(label, key)
-        form.addRow("Gravidade mínima dos achados:", self.rep_sev)
+        form.addRow("Gravidade mínima:", self.rep_sev)
         fw = QWidget()
         fl = QHBoxLayout(fw)
         fl.setContentsMargins(0, 0, 0, 0)
@@ -1374,12 +2842,12 @@ class MainWindow(QMainWindow):
             self.rep_formats[key] = cb
             fl.addWidget(cb)
         fl.addStretch(1)
-        form.addRow("Formatos gerados no fim de cada análise:", fw)
+        form.addRow("Formatos:", fw)
+        fw.setToolTip("Formatos gerados no fim de cada análise.")
         b.addLayout(form)
-        lay.addWidget(box)
 
-        mbox, m = card("Envio por e-mail")
-        self.rep_mail = QCheckBox("Enviar o relatório por e-mail quando o footprinting acabar")
+        mbox, m = card("Enviar o relatório no fim de cada análise")
+        self.rep_mail = QCheckBox("Enviar o relatório por e-mail quando uma análise acabar")
         m.addWidget(self.rep_mail)
         mform = QFormLayout()
         self.rep_to = QLineEdit()
@@ -1388,15 +2856,7 @@ class MainWindow(QMainWindow):
         m.addLayout(mform)
         self.rep_smtp_hint = hint("")
         m.addWidget(self.rep_smtp_hint)
-        lay.addWidget(mbox)
-        save = primary("Guardar")
-        save.clicked.connect(self.save_report_options)
-        r = QHBoxLayout()
-        r.addWidget(save)
-        r.addStretch(1)
-        lay.addLayout(r)
-        lay.addStretch(1)
-        return scrollable(w)
+        return box, mbox
 
     def load_report_options(self) -> None:
         s = storage.load_settings()
@@ -1408,22 +2868,14 @@ class MainWindow(QMainWindow):
         self.rep_sev.setCurrentIndex(max(0, self.rep_sev.findData(rep.get("min_severity", "baixa"))))
         self.rep_mail.setChecked(bool(rep.get("email_enabled")))
         self.rep_to.setText(rep.get("email_to", ""))
-        self.rep_smtp_hint.setText(f"A enviar através de {s['smtp']['host']}." if s["smtp"].get("host")
-                                   else "Ainda falta configurar o servidor de e-mail no separador Definições.")
+        self.rep_smtp_hint.setText(f"Envia através de {s['smtp']['host']}." if s["smtp"].get("host")
+                                   else "Preencha primeiro o servidor de e-mail (SMTP) acima.")
 
-    def save_report_options(self) -> None:
-        if self.rep_mail.isChecked() and not self.rep_to.text().strip():
-            return self.error("Indique o endereço para onde enviar o relatório.")
-        s = storage.load_settings()
-        s["report"] = {"sections": [k for k, cb in self.rep_sections.items() if cb.isChecked()],
-                       "formats": [k for k, cb in self.rep_formats.items() if cb.isChecked()] or ["pdf"],
-                       "min_severity": self.rep_sev.currentData(), "email_enabled": self.rep_mail.isChecked(),
-                       "email_to": self.rep_to.text().strip()}
-        storage.save_settings(s)
-        self.load_report_options()
-        if self.current_result:
-            self.show_result(self.current_result)
-        self.info("Opções do relatório guardadas.")
+    def _report_from_form(self) -> dict[str, Any]:
+        return {"sections": [k for k, cb in self.rep_sections.items() if cb.isChecked()],
+                "formats": [k for k, cb in self.rep_formats.items() if cb.isChecked()] or ["pdf"],
+                "min_severity": self.rep_sev.currentData(), "email_enabled": self.rep_mail.isChecked(),
+                "email_to": self.rep_to.text().strip()}
 
     # -------------------------------------------------------------- resultados
     def tab_results(self) -> QWidget:
@@ -1433,93 +2885,147 @@ class MainWindow(QMainWindow):
         box, b = card("Análises guardadas")
         self.res_table = make_table(["Data", "Alvos", "Exposição", "Achados", "Rotina"], stretch=1)
         self.res_table.doubleClicked.connect(lambda: self.open_result(selected_key(self.res_table)))
+        self.res_table.itemSelectionChanged.connect(self.update_result_buttons)
+        self.res_empty = QLabel("Ainda não há análises guardadas. Comece em Analisar: o resultado aparece aqui quando acabar.")
+        self.res_empty.setObjectName("emptyState")
+        self.res_empty.setWordWrap(True)
+        b.addWidget(self.res_empty)
         b.addWidget(self.res_table)
         row = QHBoxLayout()
-        for text, slot in (("Abrir", lambda: self.open_result(selected_key(self.res_table))), ("Apagar", self.delete_result),
-                           ("Exportar tudo…", self.export_all), ("Importar…", self.import_all)):
-            btn = danger(text) if text == "Apagar" else QPushButton(text)
-            btn.clicked.connect(slot)
+        self.res_open_btn = QPushButton("Abrir")
+        self.res_open_btn.clicked.connect(lambda: self.open_result(selected_key(self.res_table)))
+        self.res_delete_btn = danger("Apagar")
+        self.res_delete_btn.clicked.connect(self.delete_result)
+        export = QPushButton("Exportar tudo…")
+        export.clicked.connect(self.export_all)
+        imp = QPushButton("Importar…")
+        imp.clicked.connect(self.import_all)
+        for btn in (self.res_open_btn, self.res_delete_btn):
             row.addWidget(btn)
         row.addStretch(1)
+        row.addWidget(export)
+        row.addWidget(imp)
         b.addLayout(row)
         lay.addWidget(box)
         self.res_stack.addWidget(page)
 
         detail = QWidget()
         d = QVBoxLayout(detail)
+        d.setSpacing(10)
         top = QHBoxLayout()
-        back = QPushButton("← Voltar à lista")
+        back = QPushButton("← Análises")
         back.clicked.connect(lambda: self.res_stack.setCurrentIndex(0))
         top.addWidget(back)
         top.addStretch(1)
         mail = QPushButton("Enviar por e-mail…")
         mail.clicked.connect(self.email_result)
         ips_btn = QPushButton("Analisar IPs…")
+        ips_btn.setToolTip("Varrimento de portas aos IPs encontrados nesta análise.")
         ips_btn.clicked.connect(self.analyze_ips)
-        view_pdf = QPushButton("Abrir PDF")
-        view_pdf.clicked.connect(self.open_pdf)
-        save_btn = primary("Guardar relatório  ▾")
-        save_menu = QMenu(save_btn)
+        report_btn = primary("Relatório  ▾")
+        report_menu = QMenu(report_btn)
+        report_menu.addAction("Abrir PDF", self.open_pdf)
+        report_menu.addSeparator()
         for key, label in FORMATS:
-            save_menu.addAction(f"Guardar como {label}…", lambda k=key: self.save_report(k))
-        save_btn.setMenu(save_menu)
-        for x in (mail, ips_btn, view_pdf, save_btn):
-            top.addWidget(x)
+            report_menu.addAction(f"Guardar como {label}…", lambda k=key: self.save_report(k))
+        report_btn.setMenu(report_menu)
+        for btn in (mail, ips_btn, report_btn):
+            top.addWidget(btn)
         d.addLayout(top)
         self.res_title = QLabel()
-        self.res_title.setWordWrap(True)
-        self.res_title.setTextFormat(Qt.RichText)
+        self.res_title.setObjectName("resTitle")
+        self.res_title.setTextFormat(Qt.PlainText)
         d.addWidget(self.res_title)
-        kp = QHBoxLayout()
-        kp.setSpacing(12)
-        self.res_stats: dict[str, QLabel] = {}
-        for key, label in (("score", "EXPOSIÇÃO"), ("alta", "GRAVIDADE ALTA"), ("media", "GRAVIDADE MÉDIA"), ("baixa", "GRAVIDADE BAIXA")):
-            frame, fl = card()
-            fl.setContentsMargins(18, 12, 18, 12)
-            fl.setSpacing(0)
-            cap = QLabel(label)
-            cap.setObjectName("statLabel")
-            value = QLabel("0")
-            value.setObjectName("statValue")
-            fl.addWidget(cap)
-            fl.addWidget(value)
-            self.res_stats[key] = value
-            kp.addWidget(frame, 1)
-        self.res_score = self.res_stats["score"]
-        d.addLayout(kp)
-        meta = QHBoxLayout()
-        self.res_counts = QLabel()
-        self.res_counts.setObjectName("hint")
-        self.res_counts.setTextFormat(Qt.RichText)
-        self.res_counts.setWordWrap(True)
-        self.res_target = QComboBox()
-        self.res_target.setMinimumWidth(260)
-        self.res_target.currentIndexChanged.connect(self.show_target)
-        meta.addWidget(self.res_counts, 1)
-        meta.addWidget(QLabel("Alvo:"))
-        meta.addWidget(self.res_target)
-        d.addLayout(meta)
+        self.res_meta = hint("")
+        d.addWidget(self.res_meta)
+        self.res_target_bar = QWidget()
+        self.res_target_lay = QHBoxLayout(self.res_target_bar)
+        self.res_target_lay.setContentsMargins(0, 2, 0, 2)
+        self.res_target_lay.setSpacing(6)
+        self.res_target_buttons: list[QPushButton] = []
+        self.res_target_index = 0
+        d.addWidget(self.res_target_bar)
+        self.res_errors = QFrame()
+        self.res_errors.setObjectName("warnbox")
+        el_ = QVBoxLayout(self.res_errors)
+        el_.setContentsMargins(14, 10, 14, 10)
+        self.res_errors_text = QLabel()
+        self.res_errors_text.setWordWrap(True)
+        el_.addWidget(self.res_errors_text)
+        d.addWidget(self.res_errors)
+        # Painel de exposição: a pontuação e, ao lado, de onde vêm os pontos (barra dividida por gravidade).
+        expo, el = card()
+        el.setContentsMargins(22, 16, 22, 16)
+        row = QHBoxLayout()
+        row.setSpacing(28)
+        score_col = QVBoxLayout()
+        score_col.setSpacing(0)
+        self.res_score = QLabel("0")
+        self.res_score.setObjectName("scoreValue")
+        self.res_score.setTextFormat(Qt.RichText)
+        score_cap = QLabel("pontos de exposição")
+        score_cap.setObjectName("scoreCaption")
+        score_col.addWidget(self.res_score)
+        score_col.addWidget(score_cap)
+        score_col.addStretch(1)
+        row.addLayout(score_col)
+        bar_col = QVBoxLayout()
+        bar_col.setSpacing(10)
+        bar_col.addSpacing(10)
+        self.res_bar = ExposureBar()
+        bar_col.addWidget(self.res_bar)
+        self.res_legend = QLabel()
+        self.res_legend.setTextFormat(Qt.RichText)
+        bar_col.addWidget(self.res_legend)
+        self.res_scale = hint("")
+        bar_col.addWidget(self.res_scale)
+        row.addLayout(bar_col, 1)
+        el.addLayout(row)
+        d.addWidget(expo)
+
         self.res_tabs = QTabWidget()
-        self.res_findings = make_table(["Gravidade", "Área", "O que foi encontrado", "Como corrigir"], stretch=[2, 3])
-        self.res_tech = make_table(["Categoria", "Tecnologia", "Versão", "Confiança", "Evidência"])
-        self.res_ports = make_table(["IP", "Estado", "Porta", "Serviço", "Produto/versão"])
-        self.res_vulns = make_table(["Prioridade", "CVE", "Onde", "CVSS", "EPSS", "Facilidade", "KEV", "Exploit",
-                                     "Risco (0-10)", "Como corrigir"], stretch=[2, 9])
-        self.res_vulns.setToolTip("Duplo clique abre a página do CVE na NVD (com ligações para correções e exploits).")
-        self.res_vulns.cellDoubleClicked.connect(self._open_vuln)
+        self.res_findings = FindingsView()
+        self.res_tech, self.res_tech_box, self.res_tech_empty = self._table_page(
+            ["Categoria", "Tecnologia", "Versão", "Confiança", "Evidência"])
+        self.res_ports, self.res_ports_box, self.res_ports_empty = self._table_page(
+            ["IP", "Porta", "Serviço", "Produto/versão"], note="⚠ marca portas de serviços que não devem estar expostos à internet.")
+        self.res_vulns = VulnView()
         self.res_report = QTextBrowser()
         self.res_report.setOpenExternalLinks(True)
         self.res_tabs.addTab(self.res_findings, "Achados")
-        self.res_tabs.addTab(self.res_tech, "Tecnologias")
-        self.res_tabs.addTab(self.res_ports, "Portas")
+        self.res_tabs.addTab(self.res_tech_box, "Tecnologias")
+        self.res_tabs.addTab(self.res_ports_box, "Portas")
         self.res_tabs.addTab(self.res_vulns, "Vulnerabilidades")
         self.res_tabs.addTab(self.res_report, "Relatório completo")
         tabs_card, tl = card()
         tl.setContentsMargins(16, 8, 16, 12)
         tl.addWidget(self.res_tabs)
         d.addWidget(tabs_card, 1)
-        self.res_stack.addWidget(detail)
+        detail_area = scrollable(detail)
+        detail_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.res_stack.addWidget(detail_area)
         return self.res_stack
+
+    @staticmethod
+    def _table_page(headers: list[str], note: str = "") -> tuple[QTableWidget, QWidget, QLabel]:
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 8, 0, 0)
+        empty = QLabel()
+        empty.setObjectName("emptyState")
+        empty.setWordWrap(True)
+        table = make_table(headers)
+        table.setMinimumHeight(260)
+        lay.addWidget(empty)
+        lay.addWidget(table, 1)
+        if note:
+            lay.addWidget(hint(note))
+        return table, box, empty
+
+    def update_result_buttons(self) -> None:
+        has = selected_key(self.res_table) is not None
+        self.res_open_btn.setEnabled(has)
+        self.res_delete_btn.setEnabled(has)
 
     def refresh_results(self) -> None:
         rows = storage.list_results()
@@ -1532,64 +3038,116 @@ class MainWindow(QMainWindow):
             self.res_table.item(i, 2).setText("")
             self.res_table.item(i, 2).setSizeHint(QSize(width, 40))
             self.res_table.setCellWidget(i, 2, widget)
+        self.res_empty.setVisible(not rows)
+        self.res_table.setVisible(bool(rows))
+        self.update_result_buttons()
 
     def open_result(self, scan_id: str | None) -> None:
         result = storage.load_result(scan_id) if scan_id else None
         if not result:
             return self.error("Selecione uma análise na lista.")
-        self.tabs.setCurrentIndex(4)
+        self.go_to("Resultados")
         self.show_result(result)
         self.res_stack.setCurrentIndex(1)
 
     def show_result(self, result: dict[str, Any]) -> None:
         self.current_result = result
-        mail = result.get("email")
-        extra = "" if not mail else (" · relatório enviado para " + ", ".join(mail["to"]) if mail.get("sent") else f" · envio falhou: {mail.get('error')}")
-        self.res_title.setText(f"<b>Análise {result['scan_id']}</b> · {str(result.get('started_at', '')).replace('T', ' ')} · "
-                               f"fluxo {result.get('config', {}).get('preset')}{extra}")
-        self.res_target.blockSignals(True)
-        self.res_target.clear()
-        for t in result.get("targets", []):
-            self.res_target.addItem(t.get("target", "?"))
-        self.res_target.blockSignals(False)
+        targets = result.get("targets", [])
+        self.res_target_index = min(self.res_target_index, max(0, len(targets) - 1)) \
+            if result.get("scan_id") == getattr(self, "_res_shown_id", None) else 0
+        self._res_shown_id = result.get("scan_id")
+        while self.res_target_lay.count():
+            item = self.res_target_lay.takeAt(0)
+            if item.widget() is not None:
+                item.widget().hide()
+                item.widget().deleteLater()
+        self.res_target_buttons = []
+        for i, t in enumerate(targets):
+            b = pill(t.get("target", "?"))
+            b.setAutoExclusive(True)
+            b.clicked.connect(lambda _=False, n=i: self.select_target(n))
+            self.res_target_lay.addWidget(b)
+            self.res_target_buttons.append(b)
+        self.res_target_lay.addStretch(1)
+        self.res_target_bar.setVisible(len(targets) > 1)
         s = storage.load_settings()
         self.res_report.setHtml(builder.render_html(result, s["report"], s.get("organization", ""), css=report_css(self.dark)))
+        self.select_target(self.res_target_index)
+
+    def select_target(self, index: int) -> None:
+        self.res_target_index = index
+        if 0 <= index < len(self.res_target_buttons):
+            self.res_target_buttons[index].setChecked(True)
         self.show_target()
 
     def show_target(self) -> None:
-        if not self.current_result or self.res_target.currentIndex() < 0:
+        result = self.current_result
+        if not result or not result.get("targets"):
             return
-        t = self.current_result["targets"][self.res_target.currentIndex()]
+        t = result["targets"][min(self.res_target_index, len(result["targets"]) - 1)]
         s = t.get("summary", {})
         counts = s.get("counts", {})
-        self.res_score.setText(f"{s.get('exposure_score', 0)}<span style='font-size:15px;font-weight:400'> /100</span>")
+        score = s.get("exposure_score", 0)
+        when = str(result.get("started_at", "")).replace("T", " ")[:16]
+        flow = all_flows().get(result.get("config", {}).get("preset") or "", {}).get("label") or result.get("config", {}).get("preset")
+        steps = ", ".join(STEP_NAMES.get(m, m) for m in t.get("modules_run", []))
+        mail = result.get("email")
+        extra = "" if not mail else (" Relatório enviado para " + ", ".join(mail["to"]) + "." if mail.get("sent")
+                                     else f" O envio por e-mail falhou: {mail.get('error')}.")
+        self.res_title.setText(t.get("target", "?") if len(result["targets"]) == 1 else
+                               ", ".join(x.get("target", "?") for x in result["targets"]))
+        self.res_meta.setText(f"Análise de {when} com o fluxo {flow}, em {t.get('duration_seconds', '?')} s. "
+                              f"Passos: {steps}.{extra}")
+        self.res_meta.setToolTip(f"Identificador: {result.get('scan_id')}")
+        errors = t.get("errors", {})
+        self.res_errors_text.setText("Alguns passos não terminaram, por isso o resultado pode estar incompleto:\n"
+                                     + "\n".join(f"{STEP_NAMES.get(k, k)}: {v}" for k, v in errors.items()))
+        self.res_errors.setVisible(bool(errors))
+
+        self.res_score.setText(f"{score}<span style='font-size:18px;font-weight:400;color:{THEME['muted']}'> / 100</span>")
         self.res_score.setStyleSheet(f"color:{SEV_COLORS[s.get('exposure_level', 'baixa')]}")
-        for key in SEV:
-            self.res_stats[key].setText(str(counts.get(key, 0)))
-            self.res_stats[key].setStyleSheet(f"color:{SEV_COLORS[key]}" if counts.get(key, 0) else "")
-        errors = "".join(f"<br><span style='color:{SEV_COLORS['alta']}'>Erro em {k}: {v}</span>" for k, v in t.get("errors", {}).items())
-        self.res_counts.setText(f"Passos executados: {', '.join(t.get('modules_run', []))} · {t.get('duration_seconds', '?')} s{errors}")
-        fill(self.res_findings, [[SEV[f["severity"]], f["area"], f["text"], f.get("fix", "")] for f in s.get("findings", [])])
+        self.res_bar.set_counts(counts)
+        plural = {"alta": ("alta", "altas"), "media": ("média", "médias"), "baixa": ("baixa", "baixas")}
+        parts = []
+        for key in ("alta", "media", "baixa"):
+            n = counts.get(key, 0)
+            word = plural[key][0 if n == 1 else 1]
+            parts.append(f"<span style='color:{SEV_COLORS[key]}'>■</span>&nbsp;<b>{n}</b> {word} "
+                         f"<span style='color:{THEME['muted']}'>({n * SEV_POINTS[key]} pontos)</span>")
+        self.res_legend.setText("&nbsp;&nbsp;&nbsp;&nbsp;".join(parts))
+        raw = sum(counts.get(k, 0) * SEV_POINTS[k] for k in SEV_POINTS)
+        self.res_scale.setText("Cada achado alto soma 15 pontos, médio 6 e baixo 2. Serve para comparar análises do mesmo alvo."
+                               + (f" Estes achados somam {raw} pontos; a escala para nos 100." if raw > 100 else ""))
+
+        findings = s.get("findings", [])
+        self.res_findings.set_findings(findings)
+        techs = (t.get("tech") or {}).get("technologies", [])
         fill(self.res_tech, [[x["category"], x["name"], x["version"] or "-", f"{x['confidence']}%", "; ".join(x["evidence"])]
-                             for x in (t.get("tech") or {}).get("technologies", [])])
-        ports_rows = []
-        for h in (t.get("ports") or {}).get("hosts", []):
-            open_ports = [p for p in h.get("ports", []) if p.get("state") == "open"]
-            if not open_ports:
-                ports_rows.append([h["ip"], h.get("status", "-"), "-", "-", "Nenhuma porta aberta nas testadas."])
-            for p in sorted(open_ports, key=lambda x: x["port"]):
-                mark = "⚠ " if p["port"] in RISKY_PORTS else ""
-                ports_rows.append([h["ip"], h.get("status", "-"), f"{mark}{p['port']}/{p['protocol']}", p.get("service") or "-",
-                                  " ".join(x for x in (p.get("product"), p.get("version")) if x) or "-"])
-        fill(self.res_ports, ports_rows)
-        vulns = ((t.get("ports") or {}).get("vulns") or {}).get("vulns", [])
-        fill(self.res_vulns, vulns_rows(vulns), [v["links"]["nvd"] for v in vulns])
+                             for x in techs])
+        no_tech = "O fluxo usado não inclui a deteção de tecnologias." if "tech" not in t.get("modules_run", []) \
+            else "Não foi identificada nenhuma tecnologia neste alvo."
+        self.res_tech_empty.setText(no_tech)
+        self.res_tech_empty.setVisible(not techs)
+        self.res_tech.setVisible(bool(techs))
+        ran_ports = bool(t.get("ports"))
+        rows = open_ports_rows((t.get("ports") or {}).get("hosts", []))
+        n_open = sum(1 for r in rows if r[1] != "-")
+        fill(self.res_ports, rows)
+        no_ports = ("Esta análise não incluiu a análise de IP. Para a fazer agora, use Analisar IPs… em cima."
+                    if not ran_ports else "Não foram encontrados IPs para analisar.")
+        self.res_ports_empty.setText(no_ports)
+        self.res_ports_empty.setVisible(not rows)
+        self.res_ports.setVisible(bool(rows))
+        vr = (t.get("ports") or {}).get("vulns") or {}
+        vulns = vr.get("vulns", [])
+        self.res_vulns.set_vulns(vulns, no_ports if not ran_ports else
+                                 "Não há vulnerabilidades conhecidas para as versões dos serviços encontrados.", vr.get("note", ""))
+        for i, (label, n) in enumerate((("Achados", len(findings)), ("Tecnologias", len(techs)),
+                                        ("Portas", n_open), ("Vulnerabilidades", len(vulns)))):
+            self.res_tabs.setTabText(i, f"{label} ({n})")
 
     def _open_vuln(self, row: int, _column: int) -> None:
-        item = self.res_vulns.item(row, 0)
-        url = item.data(Qt.UserRole) if item else None
-        if url and str(url).startswith("https://"):
-            QDesktopServices.openUrl(QUrl(url))
+        self.res_vulns._open(row, _column)
 
     def analyze_ips(self) -> None:
         if not self.current_result:
@@ -1652,9 +3210,11 @@ class MainWindow(QMainWindow):
 
     def delete_result(self) -> None:
         scan_id = selected_key(self.res_table)
-        if scan_id and QMessageBox.question(self, "Footprinting Helper", "Apagar esta análise e os seus relatórios?") == QMessageBox.Yes:
+        if scan_id and confirm(self, "Apagar esta análise?", "Os relatórios gerados para ela também são apagados. "
+                               "Não é possível desfazer.", "Apagar análise"):
             storage.delete_result(scan_id)
             self.refresh_results()
+            self.refresh_home()
 
     def export_all(self) -> None:
         name, _ = QFileDialog.getSaveFileName(self, "Exportar tudo", "footprint-export.json", "JSON (*.json)")
@@ -1705,6 +3265,8 @@ class MainWindow(QMainWindow):
         for x in (go, open_btn, self.em_export):
             row.addWidget(x)
         row.addStretch(1)
+        self.em_msg = InlineMessage()
+        b.addWidget(self.em_msg)
         b.addLayout(row)
         lay.addWidget(box)
         self.em_card, ec = card("Resultado")
@@ -1736,7 +3298,8 @@ class MainWindow(QMainWindow):
     def analyze_mail(self) -> None:
         raw = self.em_text.toPlainText()
         if not raw.strip():
-            return self.error("Cole o cabeçalho ou abra um ficheiro.")
+            return self.em_msg.error("Cole o cabeçalho completo da mensagem ou abra um ficheiro .eml.")
+        self.em_msg.clear()
         geo = self.em_geo.isChecked()
         self.info("A analisar…")
         self.bridge.run(lambda: asyncio.run(analyze_email(raw, geo=geo)), self.show_mail)
@@ -1771,19 +3334,102 @@ class MainWindow(QMainWindow):
             Path(name).write_text(json.dumps(self.em_result, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # --------------------------------------------------------------- definições
-    def tab_settings(self) -> QWidget:
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        box, bl = card("Geral")
+    def build_settings_dialog(self) -> QDialog:
+        """Janela de definições (abre pelo menu do canto inferior esquerdo ou Ctrl+,). Fica aberta até a fechar."""
+        dialog = QDialog(self)
+        dialog.setObjectName("settingsDialog")
+        dialog.setWindowTitle("Definições")
+        dialog.resize(900, 640)
+        dialog.setMinimumSize(760, 520)
+        root = QHBoxLayout(dialog)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        self.settings_nav = QListWidget()
+        self.settings_nav.setObjectName("settingsNav")
+        self.settings_nav.setFixedWidth(210)
+        self.settings_nav.setCursor(Qt.PointingHandCursor)
+        stack = QStackedWidget()
+        self.settings_sections: list[str] = []
+        right = QVBoxLayout()
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(0)
+        right.addWidget(stack, 1)
+        root.addWidget(self.settings_nav)
+        root.addLayout(right, 1)
+
+        def page(title: str, subtitle: str) -> QVBoxLayout:
+            w = QWidget()
+            lay = QVBoxLayout(w)
+            lay.setContentsMargins(28, 24, 28, 20)
+            lay.setSpacing(14)
+            head = QLabel(title)
+            head.setObjectName("dialogTitle")
+            sub = QLabel(subtitle)
+            sub.setObjectName("pageSub")
+            sub.setWordWrap(True)
+            lay.addWidget(head)
+            lay.addWidget(sub)
+            area = scrollable(w)
+            area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            stack.addWidget(area)
+            self.settings_sections.append(title)
+            self.settings_nav.addItem(title)
+            return lay
+
+        lay = page("Geral", "Nome da organização e o que acontece ao fechar a janela.")
+        box, bl = card()
         f = QFormLayout()
         bl.addLayout(f)
         self.set_org = QLineEdit()
         f.addRow("Organização (capa dos relatórios):", self.set_org)
         self.set_ask = QCheckBox("Perguntar sempre o que fazer ao fechar a janela")
         f.addRow(self.set_ask)
-        self.set_tray = QCheckBox("Ao fechar a janela (sem perguntar), manter a aplicação na bandeja para as rotinas continuarem a correr")
+        self.set_tray = QCheckBox("Ao fechar a janela, manter a aplicação na bandeja (as rotinas continuam)")
         f.addRow(self.set_tray)
         lay.addWidget(box)
+        abox, al = card("Alvos com autorização confirmada")
+        al.addWidget(hint("Domínios e IPs para os quais já confirmou ter autorização. Para estes, a aplicação não volta a "
+                          "pedir a confirmação. Esqueça os que deixaram de ser da sua organização."))
+        self.set_auth_list = QListWidget()
+        self.set_auth_list.setMaximumHeight(170)
+        self.set_auth_list.setMaximumWidth(FORM_FIELD_MAX)
+        self.set_auth_empty = QLabel("Ainda não confirmou nenhum alvo.")
+        self.set_auth_empty.setObjectName("emptyState")
+        al.addWidget(self.set_auth_empty)
+        al.addWidget(self.set_auth_list)
+        arow = QHBoxLayout()
+        self.set_auth_forget = QPushButton("Esquecer selecionado")
+        self.set_auth_forget.clicked.connect(lambda: self.forget_authorized(all_=False))
+        self.set_auth_clear = danger("Esquecer todos")
+        self.set_auth_clear.clicked.connect(lambda: self.forget_authorized(all_=True))
+        self.set_auth_list.itemSelectionChanged.connect(
+            lambda: self.set_auth_forget.setEnabled(bool(self.set_auth_list.selectedItems())))
+        arow.addWidget(self.set_auth_forget)
+        arow.addWidget(self.set_auth_clear)
+        arow.addStretch(1)
+        al.addLayout(arow)
+        lay.addWidget(abox)
+        lay.addStretch(1)
+
+        lay = page("Aparência", "Aplica-se logo. Sistema segue o modo claro ou escuro do sistema operativo.")
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(14)
+        self.theme_cards: list[ThemeCard] = []
+        for key, label in THEME_PREFS:
+            tc = ThemeCard(key, label)
+            tc.clicked.connect(lambda _=False, k=key: self.set_theme(k))
+            cards_row.addWidget(tc)
+            self.theme_cards.append(tc)
+        cards_row.addStretch(1)
+        lay.addLayout(cards_row)
+        lay.addStretch(1)
+
+        report_box, mail_box = self.report_cards()
+        lay = page("Relatórios", "O que entra nos relatórios e em que formatos são gerados.")
+        lay.addWidget(report_box)
+        lay.addStretch(1)
+
+        lay = page("E-mail", "Servidor que envia os relatórios e envio automático no fim das análises.")
         sbox, sv = card("Servidor de e-mail (SMTP)")
         sv.addWidget(hint("Necessário para enviar relatórios. No Gmail e no Outlook use uma palavra-passe de aplicação, não a da conta. "
                           f"A palavra-passe fica guardada só neste computador, em {storage.SETTINGS_FILE}."))
@@ -1806,7 +3452,11 @@ class MainWindow(QMainWindow):
             sf.addRow(label, widget)
         sv.addLayout(sf)
         lay.addWidget(sbox)
-        obox, ol = card("Outputs dos comandos")
+        lay.addWidget(mail_box)
+        lay.addStretch(1)
+
+        lay = page("Outputs dos comandos", "Onde fica o texto devolvido por cada ferramenta (nmap, DNS, vulners…).")
+        obox, ol = card()
         ol.addWidget(hint("O output de cada comando/ferramenta (nmap, DNS, vulners…) fica guardado em texto, um ficheiro "
                           "por comando, numa pasta por fase (ip-discovery, dns, port-scan, vuln-lookup), dentro de "
                           "'command-output' na pasta escolhida. Vazio = pasta de dados da aplicação."))
@@ -1822,7 +3472,10 @@ class MainWindow(QMainWindow):
         orow.addWidget(open_out)
         ol.addLayout(orow)
         lay.addWidget(obox)
-        vbox, vl = card("Vulnerabilidades: token do cvedetails.com")
+        lay.addStretch(1)
+
+        lay = page("Vulnerabilidades", "Fontes extra para priorizar os CVE encontrados na análise de IP.")
+        vbox, vl = card("Token do cvedetails.com")
         vl.addWidget(hint("Com o token, a análise de IP junta aos CVE os indicadores de exploração do cvedetails.com. Sem ele "
                           "continua a usar EPSS, CISA KEV e NVD, e o relatório leva só a ligação para cada CVE."))
         links = QLabel(f"<a href='{vuln_intel.CVEDETAILS_SITE_URL}'>Abrir cvedetails.com (criar conta / iniciar sessão)</a>"
@@ -1847,21 +3500,59 @@ class MainWindow(QMainWindow):
         self.set_cvd_env = hint("")
         vl.addWidget(self.set_cvd_env)
         lay.addWidget(vbox)
-        row = QHBoxLayout()
-        save = primary("Guardar")
-        save.clicked.connect(self.save_settings_form)
+        lay.addStretch(1)
+
+        foot = QFrame()
+        foot.setObjectName("dialogFoot")
+        row = QHBoxLayout(foot)
+        row.setContentsMargins(20, 12, 20, 12)
+        self.settings_msg = InlineMessage()
         test = QPushButton("Enviar e-mail de teste…")
         test.clicked.connect(self.test_email)
-        row.addWidget(save)
-        row.addWidget(test)
+        close = QPushButton("Fechar")
+        close.clicked.connect(dialog.close)
+        save = primary("Guardar")
+        save.setDefault(True)
+        save.clicked.connect(self.save_settings_form)
+        row.addWidget(self.settings_msg, 1)
         row.addStretch(1)
-        lay.addLayout(row)
-        lay.addStretch(1)
-        return scrollable(w)
+        row.addWidget(test)
+        row.addWidget(close)
+        row.addWidget(save)
+        right.addWidget(foot)
+        self.settings_nav.currentRowChanged.connect(stack.setCurrentIndex)
+        self.settings_nav.setCurrentRow(0)
+        align_forms(dialog)
+        return dialog
+
+    def load_authorized(self) -> None:
+        targets = storage.load_settings().get("authorized_targets", [])
+        self.set_auth_list.clear()
+        self.set_auth_list.addItems(targets)
+        self.set_auth_list.setVisible(bool(targets))
+        self.set_auth_empty.setVisible(not targets)
+        self.set_auth_forget.setEnabled(False)
+        self.set_auth_clear.setEnabled(bool(targets))
+
+    def forget_authorized(self, all_: bool) -> None:
+        s = storage.load_settings()
+        if all_:
+            if not confirm(self.settings_dialog, "Esquecer todos os alvos autorizados?",
+                           "A próxima análise a cada um volta a pedir a confirmação de autorização.", "Esquecer todos"):
+                return
+            s["authorized_targets"] = []
+        else:
+            gone = {i.text() for i in self.set_auth_list.selectedItems()}
+            s["authorized_targets"] = [t for t in s.get("authorized_targets", []) if t not in gone]
+        storage.save_settings(s)
+        self.load_authorized()
+        for check in (self.home_auth, self.scan_auth, self.sched_auth):
+            check.set_targets(check.targets)
 
     def load_settings_form(self) -> None:
         s = storage.load_settings()
         self.settings = s
+        self.load_authorized()
         self.set_org.setText(s.get("organization", ""))
         self.set_tray.setChecked(bool(s.get("keep_in_tray", True)))
         self.set_ask.setChecked(bool(s.get("ask_on_close", True)))
@@ -1882,7 +3573,12 @@ class MainWindow(QMainWindow):
                                  "sobre este campo." if os.environ.get("FOOTPRINT_CVEDETAILS_TOKEN") else "")
 
     def save_settings_form(self) -> bool:
+        if self.rep_mail.isChecked() and not self.rep_to.text().strip():
+            self.open_settings("E-mail", reload=False)
+            self.settings_msg.error("Indique para que endereço enviar o relatório, ou desligue o envio automático.")
+            return False
         s = storage.load_settings()
+        s["report"] = self._report_from_form()
         s["organization"] = self.set_org.text().strip()
         s["keep_in_tray"] = self.set_tray.isChecked()
         s["ask_on_close"] = self.set_ask.isChecked()
@@ -1894,6 +3590,11 @@ class MainWindow(QMainWindow):
         storage.save_settings(s)
         self.settings = s
         self.load_report_options()
+        self.sync_theme_controls()
+        self.refresh_home()
+        self.settings_msg.ok("Definições guardadas.")
+        if self.current_result:
+            self.show_result(self.current_result)
         self.info("Definições guardadas.")
         return True
 
@@ -1943,7 +3644,7 @@ class MainWindow(QMainWindow):
         if choice == "site":
             QDesktopServices.openUrl(QUrl(vuln_intel.CVEDETAILS_SITE_URL))
         if choice in ("go", "site"):
-            self.tabs.setCurrentIndex(self.tabs.titles.index("Definições"))
+            self.open_settings("Vulnerabilidades")
 
     def confirm_report_download(self) -> bool:
         """Aviso de falsos positivos antes de guardar/abrir um relatório com CVE (pode ser desligado)."""
@@ -2010,7 +3711,7 @@ def main() -> int:
     app._wheel_guard = WheelGuard(app)   # a roda do rato não muda listas nem números ao deslizar a página
     app.installEventFilter(app._wheel_guard)
     app.setQuitOnLastWindowClosed(False)
-    apply_theme(app, storage.load_settings().get("theme", "dark") == "dark")
+    apply_theme(app, resolve_dark(theme_pref(), app))
     # Duas instâncias correriam as mesmas rotinas duas vezes.
     lock = QLockFile(str(DATA_DIR / "footprint.lock"))
     lock.setStaleLockTime(0)

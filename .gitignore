@@ -1,0 +1,29 @@
+# Dados do utilizador: definições (inclui a palavra-passe do e-mail), resultados,
+# relatórios, varrimentos e rotinas. Nunca vão para o repositório.
+app/data/
+
+# Ambientes virtuais (o install cria .venv na raiz ou em app/)
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Atalhos e ficheiros de sistema
+*.lnk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editores
+.vscode/
+.idea/
+
+# Ferramentas locais
+.claude/settings.local.json

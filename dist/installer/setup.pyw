@@ -1,7 +1,7 @@
 """Instalador gráfico do Footprinting Helper.
 
-Duplo clique neste ficheiro (ou em scripts/Instalar-Footprint.vbs / scripts/build.bat) abre o
-assistente, sem janela de comandos. Opções para automação:  --cli  --auto  --js  --no-nmap  --no-tests
+Abre-se com dist/install.bat (Windows) ou dist/install.sh (Linux e macOS), que procuram o Python e
+lançam este assistente sem janela de comandos. Opções para automação:  --cli  --auto  --js  --no-nmap  --no-tests
 """
 from __future__ import annotations
 
@@ -15,10 +15,10 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-ACCENT, ACCENT_HOVER = "#7c83ff", "#969cff"
-BG, INK, MUTED, LINE, SOFT = "#0d1117", "#e6edf3", "#8b949e", "#2a313c", "#161b22"
+ACCENT, ACCENT_HOVER, ACCENT_INK = "#4cc2b8", "#6fd3ca", "#062320"   # as cores da aplicação (tema escuro)
+BG, INK, MUTED, LINE, SOFT = "#0e1716", "#e3ecea", "#8fa3a0", "#253634", "#152120"
 OK, WARN, BAD = "#3fb950", "#d29922", "#f85149"
-SIDE_TOP, SIDE_BOTTOM = "#010409", "#161b3a"
+SIDE_TOP, SIDE_BOTTOM = "#0a1312", "#12302f"
 FONT_CHOICES = ("Segoe UI Variable", "Segoe UI", "SF Pro Text", "Helvetica Neue", "Inter", "Noto Sans", "DejaVu Sans")
 
 
@@ -90,7 +90,7 @@ class Btn(tk.Canvas if tk else object):
         self.delete("all")
         if self.primary:
             fill = ACCENT_HOVER if (self.hover and self.enabled) else ACCENT
-            fg = "#ffffff"
+            fg = ACCENT_INK
         else:
             fill = "#21262d" if (self.hover and self.enabled) else SOFT
             fg = INK
@@ -261,7 +261,7 @@ class Wizard:
         self.stage_box = tk.Frame(p, bg=BG)
         self.stage_box.pack(fill="both", expand=True, padx=pad)
         self.log_box = tk.Frame(p, bg=BG)
-        self.log = tk.Text(self.log_box, bg="#010409", fg="#c9d1d9", font=("Consolas" if core.IS_WIN else "Monospace", 9), relief="flat",
+        self.log = tk.Text(self.log_box, bg="#0a1312", fg="#c9d6d3", font=("Consolas" if core.IS_WIN else "Monospace", 9), relief="flat",
                            wrap="none", height=12, padx=8, pady=8, state="disabled")
         self.log.pack(fill="both", expand=True)
         bottom = tk.Frame(p, bg=BG)
@@ -284,7 +284,7 @@ class Wizard:
         self.msg_done.pack(anchor="w", padx=pad, pady=(6, 0))
         self.warn_done = self.label(p, "", 10, color=WARN, wraplength=self.S(440))
         self.warn_done.pack(anchor="w", padx=pad, pady=(10, 0))
-        self.err_text = tk.Text(p, bg="#010409", fg="#c9d1d9", font=("Consolas" if core.IS_WIN else "Monospace", 9), relief="flat", height=8,
+        self.err_text = tk.Text(p, bg="#0a1312", fg="#c9d6d3", font=("Consolas" if core.IS_WIN else "Monospace", 9), relief="flat", height=8,
                                 wrap="none", padx=8, pady=8)
         bar = tk.Frame(p, bg=BG)
         bar.pack(side="bottom", fill="x", padx=pad, pady=self.S(28))
@@ -387,7 +387,7 @@ class Wizard:
         self.draw_badge(True)
         self.title_done.configure(text="Footprinting Helper instalado")
         extra = "  " + r.tests if r.tests else ""
-        shortcuts = "Criei um atalho para abrir a aplicação." if r.shortcuts else "Abra a aplicação com scripts/open-gui-interface."
+        shortcuts = "Criei um atalho para abrir a aplicação." if r.shortcuts else "Abra a aplicação com dist/footprint gui."
         self.msg_done.configure(text=f"Está tudo pronto. {shortcuts}{extra}")
         self.warn_done.configure(text="\n".join("• " + w for w in r.warnings))
         self.err_text.pack_forget()

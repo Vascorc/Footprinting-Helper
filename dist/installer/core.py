@@ -18,8 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-APP = Path(__file__).resolve().parent.parent          # a pasta app/
-SCRIPTS = APP.parent / "scripts"
+DIST = Path(__file__).resolve().parent.parent         # a pasta dist/ (instalar, desinstalar, linha de comandos)
+APP = DIST.parent / "app"                             # o projeto Python (pyproject.toml, footprint/, tests/)
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 MIN_PYTHON = (3, 10)
@@ -27,7 +27,7 @@ VENV = APP / ".venv"
 ASSETS = APP / "footprint" / "assets"
 ICON_ICO = ASSETS / "app.ico"
 ICON_PNG = ASSETS / "logo-512.png"
-LAUNCHERS = ("build.sh", "open-in-cmd.sh", "open-gui-interface.sh")
+LAUNCHERS = ("install.sh", "uninstall.sh", "footprint.sh")
 # Verifica se as bibliotecas já instaladas no ambiente estão inteiras: cada pacote tem o seu RECORD e os
 # principais importam-se. Sai com erro (e o instalador recria o ambiente) se algum estiver danificado.
 VENV_PROBE = """
@@ -395,14 +395,15 @@ def install(opts: Options, emit: Emit) -> Result:
         if status:
             part("deps", min(0.92, seen[0] / PACKAGES_EXPECTED), status)
 
-    checked([str(py), "-m", "pip", "install", "--progress-bar", "off", "-r", str(SCRIPTS / "requirements.txt")], "deps",
+    # As dependências vêm só do pyproject.toml (uma única lista). Primeiro instalam-se as bibliotecas…
+    checked([str(py), "-m", "pip", "install", "--progress-bar", "off", "-e", "."], "deps",
             "A instalação das bibliotecas", on_pip)
     part("deps", 1)
 
-    # 5. o próprio Footprinting Helper (modo editável: fica ligado a esta pasta)
+    # 5. …e confirma-se que o próprio Footprinting Helper ficou registado (modo editável: ligado a esta pasta).
     start("app")
-    checked([str(py), "-m", "pip", "install", "--progress-bar", "off", "--no-deps", "-e", "."], "app", "A instalação do Footprinting Helper",
-            lambda l: part("app", 0.6, pip_status(l)))
+    checked([str(py), "-m", "pip", "show", "footprint-defensivo"], "app", "O registo do Footprinting Helper",
+            lambda l: part("app", 0.6))
     part("app", 1)
 
     # 5b. opcional: Chromium para renderizar JavaScript
@@ -436,7 +437,7 @@ def install(opts: Options, emit: Emit) -> Result:
     start("shortcuts")
     if not IS_WIN:
         for name in LAUNCHERS:
-            f = SCRIPTS / name
+            f = DIST / name
             if f.exists():
                 f.chmod(0o755)
     try:
@@ -637,6 +638,7 @@ def run_cli(opts: Options) -> int:
         print(f"AVISO: {w}")
     if result.tests:
         print(f"Testes: {result.tests}")
-    launcher = "open-gui-interface.bat" if IS_WIN else "open-gui-interface.sh"
-    print(f"Abrir a aplicação: {SCRIPTS / launcher}")
+    launcher = DIST / ("footprint.bat" if IS_WIN else "footprint.sh")
+    print(f"Abrir a aplicação: pelo atalho criado, ou com  {launcher} gui")
+    print(f"Linha de comandos:  {launcher} --help")
     return 0

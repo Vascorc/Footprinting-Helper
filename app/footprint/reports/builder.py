@@ -16,7 +16,7 @@ from ..storage import REPORTS_DIR
 
 SEV_ORDER = {"alta": 0, "media": 1, "baixa": 2}
 SEV_LABEL = {"alta": "Alta", "media": "Média", "baixa": "Baixa"}
-SEV_COLOR = {"alta": "#b42318", "media": "#b54708", "baixa": "#3b6b3b"}
+SEV_COLOR = {"alta": "#b42318", "media": "#9a5a00", "baixa": "#5f6f86"}
 # Secção do relatório -> chave dos dados em bruto (para o JSON filtrado).
 SECTION_DATA = {"http": "http", "seguranca": "http", "tech": "tech", "source": "source",
                 "urls": "urls", "crawler": "crawler", "dns": "dns", "active": "active", "ports": "ports", "vulns": "ports"}
@@ -320,8 +320,8 @@ def build_blocks(result: dict[str, Any], options: dict[str, Any]) -> list[Block]
 
 # ---- HTML -----------------------------------------------------------------
 CSS = """
-:root{--bg:#f6f7f9;--card:#fff;--ink:#1b2430;--muted:#5d6b7a;--line:#dfe3e8;--accent:#1f5fa8}
-@media (prefers-color-scheme:dark){:root{--bg:#12161c;--card:#1a2029;--ink:#e6eaf0;--muted:#9aa7b5;--line:#2c3542;--accent:#6aa9ee}}
+:root{--bg:#eef2f1;--card:#fff;--ink:#14211f;--muted:#5d6e6b;--line:#d8e0de;--accent:#0b7a75}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1716;--card:#152120;--ink:#e3ecea;--muted:#8fa3a0;--line:#253634;--accent:#4cc2b8}}
 body{font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink);margin:0;padding:24px 16px}
 main{max-width:1000px;margin:auto}h1{font-size:22px;border-bottom:2px solid var(--accent);padding-bottom:6px;margin-top:36px;overflow-wrap:anywhere}
 h2{font-size:17px;margin-top:26px}.cover{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:22px}
@@ -431,7 +431,7 @@ def render_pdf(result: dict[str, Any], options: dict[str, Any], path: Path, orga
     body = ParagraphStyle("b", parent=base["BodyText"], fontSize=9.5, leading=13)
     cell = ParagraphStyle("c", parent=body, fontSize=7.8, leading=9.8, wordWrap="CJK")
     head = ParagraphStyle("hc", parent=cell, fontName="Helvetica-Bold", textColor=colors.white)
-    h1 = ParagraphStyle("h1", parent=base["Heading1"], fontSize=16, spaceBefore=6, textColor=colors.HexColor("#1f5fa8"))
+    h1 = ParagraphStyle("h1", parent=base["Heading1"], fontSize=16, spaceBefore=6, textColor=colors.HexColor("#0b7a75"))
     h2 = ParagraphStyle("h2", parent=base["Heading2"], fontSize=12, spaceBefore=10)
     esc = lambda s: html.escape("" if s is None else str(s))
     width = A4[0] - 30 * mm
@@ -453,7 +453,7 @@ def render_pdf(result: dict[str, Any], options: dict[str, Any], path: Path, orga
                   ["Início", result.get("started_at", "")], ["Fim", result.get("finished_at", "")],
                   ["Alvos", ", ".join(t.get("target", "") for t in result.get("targets", []))]]
     ct = Table([[Paragraph(esc(a), head), Paragraph(esc(b), body)] for a, b in cover_rows], colWidths=[35 * mm, width - 35 * mm])
-    ct.setStyle(TableStyle([("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#1f5fa8")),
+    ct.setStyle(TableStyle([("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#0b7a75")),
                             ("GRID", (0, 0), (-1, -1), 0.4, colors.lightgrey), ("VALIGN", (0, 0), (-1, -1), "TOP")]))
     story += [ct, PageBreak()]
 
@@ -473,7 +473,7 @@ def render_pdf(result: dict[str, Any], options: dict[str, Any], path: Path, orga
             story.append(Spacer(1, 2 * mm))
         elif blk["t"] == "links":
             story.append(Paragraph(f"<font color='grey'>{esc(blk['label'])}:</font> " + " · ".join(
-                f"<link href='{esc(_safe_url(u))}' color='#1f5fa8'>{esc(t)}</link>" for t, u in blk["links"]), cell))
+                f"<link href='{esc(_safe_url(u))}' color='#0b7a75'>{esc(t)}</link>" for t, u in blk["links"]), cell))
             story.append(Spacer(1, 1.5 * mm))
         elif blk["t"] == "table" and blk["rows"]:
             n = len(blk["headers"])
@@ -481,7 +481,7 @@ def render_pdf(result: dict[str, Any], options: dict[str, Any], path: Path, orga
             weights = [max(9, min(48, max(len(r[i]) for r in sample))) for i in range(n)]
             col_w = [width * w / sum(weights) for w in weights]
             data = [[Paragraph(esc(hd), head) for hd in blk["headers"]]]
-            style = [("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#33475b")),
+            style = [("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#12302f")),
                      ("GRID", (0, 0), (-1, -1), 0.3, colors.lightgrey), ("VALIGN", (0, 0), (-1, -1), "TOP"),
                      ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3)]
             for ri, row in enumerate(blk["rows"], start=1):

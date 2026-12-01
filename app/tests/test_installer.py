@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "installer"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "dist" / "installer"))
 import core  # noqa: E402
 
 
@@ -221,6 +221,5 @@ if __name__ == "__main__":
 class VenvProbe(unittest.TestCase):
     def test_probe_passes_on_a_healthy_interpreter(self):
         import subprocess
-        import installer.core as core
         r = subprocess.run([sys.executable, "-c", core.VENV_PROBE], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
