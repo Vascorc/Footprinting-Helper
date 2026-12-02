@@ -96,6 +96,10 @@ class Btn(tk.Canvas if tk else object):
             fg = INK
         if not self.enabled:
             fill, fg = "#21262d", "#6e7681"
+        need = tkfont.Font(font=self.font).measure(self.text) + 2 * max(16, self.h // 2)  # o texto cabe sempre
+        if need > self.w:
+            self.w = need
+            self.configure(width=need)
         round_rect(self, 1, 1, self.w - 1, self.h - 1, 10, fill=fill, outline="")
         self.create_text(self.w / 2, self.h / 2, text=self.text, fill=fg, font=self.font)
 
@@ -288,7 +292,7 @@ class Wizard:
                                 wrap="none", padx=8, pady=8)
         bar = tk.Frame(p, bg=BG)
         bar.pack(side="bottom", fill="x", padx=pad, pady=self.S(28))
-        self.done_primary = Btn(bar, "Abrir o Footprinting Helper", self.open_app, self.f(11, True), primary=True, width=self.S(180), height=self.S(42))
+        self.done_primary = Btn(bar, "Abrir a aplicação", self.open_app, self.f(11, True), primary=True, width=self.S(180), height=self.S(42))
         self.done_primary.pack(side="right")
         self.done_secondary = Btn(bar, "Fechar", self.root.destroy, self.f(11), width=self.S(110), height=self.S(42))
         self.done_secondary.pack(side="right", padx=10)
@@ -392,7 +396,7 @@ class Wizard:
         self.warn_done.configure(text="\n".join("• " + w for w in r.warnings))
         self.err_text.pack_forget()
         self.done_copy.pack_forget()
-        self.done_primary.text, self.done_primary.command = "Abrir o Footprinting Helper", self.open_app
+        self.done_primary.text, self.done_primary.command = "Abrir a aplicação", self.open_app
         self.done_primary.draw()
         self.show("done")
 

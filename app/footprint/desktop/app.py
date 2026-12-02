@@ -239,6 +239,7 @@ QListWidget {{ background:transparent; border:0; outline:0; }}
 QListWidget::item {{ padding:10px 10px; border-radius:8px; color:{ink}; }}
 QListWidget::item:hover {{ background:{row}; }}
 QListWidget::item:selected {{ background:{soft}; color:{ink}; }}
+QListWidget#flowList::item:disabled {{ color:{muted}; background:transparent; padding:14px 10px 4px 10px; font-weight:600; }}
 QTabWidget::pane {{ border:0; border-top:1px solid {line}; }}
 QTabBar::tab {{ background:transparent; color:{muted}; padding:9px 4px; margin-right:22px; border:0; border-bottom:2px solid transparent; }}
 QTabBar::tab:selected {{ color:{accent}; border-bottom:2px solid {accent}; font-weight:600; }}
@@ -994,10 +995,30 @@ class AuthCheck(QWidget):
         self.set_targets(self.targets)
 
 
+class ElidedLabel(QLabel):
+    """Uma só linha: o texto que não cabe acaba em reticências (o texto completo fica na dica)."""
+
+    def __init__(self, text: str, name: str = "") -> None:
+        super().__init__()
+        self.full = text
+        if name:
+            self.setObjectName(name)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.setText(self.fontMetrics().elidedText(self.full, Qt.ElideRight, self.width()))
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(120, self.fontMetrics().height())
+
+
 class OptionCard(QPushButton):
     """Cartão selecionável: título, descrição e uma linha de detalhe (fluxos de procura, intensidades)."""
 
-    def __init__(self, key: str, title: str, desc: str = "", detail: str = "", tag: str = "", warn: bool = False) -> None:
+    def __init__(self, key: str, title: str, desc: str = "", detail: str = "", tag: str = "", warn: bool = False,
+                 tags: list[tuple[str, bool]] | None = None, compact: bool = False) -> None:
         super().__init__()
         self.key = key
         self.setObjectName("optionCard")
@@ -1007,12 +1028,14 @@ class OptionCard(QPushButton):
         self.setAccessibleDescription(desc)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(4)
+        lay.setContentsMargins(*((12, 8, 12, 8) if compact else (14, 12, 14, 12)))
+        lay.setSpacing(2 if compact else 4)
         self.title = _label(title, "optTitle")
         self.title.setWordWrap(True)
         lay.addWidget(self.title)
-        if desc:
+        if desc and compact:
+            lay.addWidget(ElidedLabel(desc, "optDesc"))
+        elif desc:
             d = _label(desc, "optDesc")
             d.setWordWrap(True)
             lay.addWidget(d)
@@ -1022,6 +1045,13 @@ class OptionCard(QPushButton):
             lay.addWidget(x)
         if tag:
             lay.addWidget(_label(tag, "tagWarn" if warn else "tagCalm"))
+        if tags:
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            for text, is_warn in tags:
+                row.addWidget(_label(text, "tagWarn" if is_warn else "tagCalm"))
+            row.addStretch(1)
+            lay.addLayout(row)
         lay.addStretch(1)
 
     def hasHeightForWidth(self) -> bool:  # noqa: N802
@@ -1788,7 +1818,7 @@ class MainWindow(QMainWindow):
         root_lay.addWidget(stack, 1)
         self.setCentralWidget(root)
         subtitles = {"Início": "", "Analisar": "Escolha os domínios e o fluxo de procura. A análise corre em segundo plano.",
-                     "Fluxos de procura": "Um fluxo é a lista de passos que uma análise executa. Crie os seus a partir dos de origem.",
+                     "Fluxos de procura": "Um fluxo é a lista de passos que uma análise executa. Os oficiais vêm com a aplicação; os personalizados são os seus.",
                      "Agendamento": "Marque análises para uma hora certa ou crie rotinas.",
                      "Resultados": "Histórico das análises, achados e relatórios.",
                      "Analisar e-mail": "Veja de onde veio uma mensagem e se é de confiança."}
@@ -2300,12 +2330,14 @@ class MainWindow(QMainWindow):
         for i, (key, f) in enumerate(flows.items()):
             steps = ", ".join(STEP_NAMES.get(m, m) for m in f.get("modules", []))
             intrusive = "ports" in f.get("modules", [])
-            card_ = OptionCard(key, f.get("label", key), (f.get("description") or "").strip(),
-                               ("Predefinido. " if key == default else "") + f"Passos: {steps}.",
-                               "Manda pacotes aos IPs encontrados (análise de portas)." if intrusive
-                               else "Só observa: não faz varrimento de portas.", warn=intrusive)
+            desc = (f.get("description") or "").strip()
+            short = desc.split(". ")[0].rstrip(".")
+            tags = ([("Predefinido", False)] if key == default else []) + ([("Analisa portas", True)] if intrusive else [])
+            card_ = OptionCard(key, f.get("label", key), short, tags=tags, compact=True)
+            card_.setToolTip((desc + "\n\n" if desc else "") + f"Passos: {steps}."
+                             + ("\nManda pacotes aos IPs encontrados (análise de portas)." if intrusive else ""))
             card_.clicked.connect(lambda _=False, k=key: self.pick_flow(k))
-            self.flow_cards.addWidget(card_, i // 2, i % 2)
+            self.flow_cards.addWidget(card_, i // 3, i % 3)
             self.flow_card_widgets[key] = card_
         self.pick_flow(keep if keep in flows else default)
 
@@ -2366,8 +2398,11 @@ class MainWindow(QMainWindow):
         lay = QHBoxLayout(w)
         left, l = card("Fluxos")
         self.flow_list = QListWidget()
+        self.flow_list.setObjectName("flowList")
         self.flow_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.flow_list.setWordWrap(True)
+        self.flow_list.setTextElideMode(Qt.ElideNone)
+        self.flow_list.setResizeMode(QListWidget.Adjust)        # volta a medir as linhas quando a largura muda
         self.flow_list.currentItemChanged.connect(self.load_flow_form)
         l.addWidget(self.flow_list, 1)
         grid = QGridLayout()
@@ -2385,7 +2420,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.flow_default_btn, 1, 0)
         grid.addWidget(self.flow_delete_btn, 1, 1)
         l.addLayout(grid)
-        left.setMaximumWidth(290)
+        left.setFixedWidth(300)
         lay.addWidget(left, 1)
 
         right, r_outer = card()
@@ -2493,13 +2528,26 @@ class MainWindow(QMainWindow):
             combo.blockSignals(False)
         self.flow_list.blockSignals(True)
         self.flow_list.clear()
-        for key, f in flows.items():
-            tags = [t for t, on in (("predefinido", key == default), ("de origem", f.get("builtin"))) if on]
-            item = QListWidgetItem(f.get("label", key) + ("\n" + ", ".join(tags) if tags else "\ncriado por si"))
-            item.setData(Qt.UserRole, key)
-            self.flow_list.addItem(item)
-            if key == select:
-                self.flow_list.setCurrentItem(item)
+        official = [k for k, f in flows.items() if f.get("builtin")]
+        custom = [k for k in flows if k not in official]
+        for title, keys, empty in (("Oficiais", official, ""),
+                                   ("Personalizados", custom, "Ainda não tem nenhum. Use Novo fluxo ou Duplicar.")):
+            head = QListWidgetItem(title)
+            head.setFlags(Qt.NoItemFlags)                         # título da secção: não se seleciona
+            self.flow_list.addItem(head)
+            if not keys and empty:
+                note = QListWidgetItem(empty)
+                note.setFlags(Qt.NoItemFlags)
+                self.flow_list.addItem(note)
+            for key in keys:
+                f = flows[key]
+                item = QListWidgetItem(f.get("label", key) + ("\npredefinido" if key == default else ""))
+                item.setData(Qt.UserRole, key)
+                if f.get("builtin"):
+                    item.setToolTip("Fluxo oficial: não se altera. Use Duplicar para criar uma cópia editável.")
+                self.flow_list.addItem(item)
+                if key == select:
+                    self.flow_list.setCurrentItem(item)
         self.flow_list.blockSignals(False)
         self.load_flow_form()
 
@@ -2528,7 +2576,7 @@ class MainWindow(QMainWindow):
         self.flow_default_btn.setEnabled(key != default)
         self.flow_dup_btn.setEnabled(True)
         self.flow_msg.clear()
-        self.flow_note.setText("Este fluxo vem com a aplicação e não se altera. Para o mudar, use Duplicar: fica uma cópia "
+        self.flow_note.setText("Este é um fluxo oficial e não se altera. Para o mudar, use Duplicar: fica uma cópia "
                                "editável." if builtin else "")
         self.flow_note.setVisible(builtin)
 
