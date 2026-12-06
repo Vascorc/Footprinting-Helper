@@ -14,7 +14,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 
 from .. import __version__, storage
-from ..config import MODULES, PortScanOptions, REPORT_SECTIONS
+from ..config import MODULES, PortScanOptions, REPORT_LEVELS, REPORT_SECTIONS, report_level
 from .. import cmdlog
 from ..engine import vuln_intel
 from ..engine.email_analysis import analyze_email
@@ -81,6 +81,7 @@ def index() -> str:
 @app.get("/api/meta")
 def meta() -> dict[str, Any]:
     return {"version": __version__, "modules": MODULES, "report_sections": REPORT_SECTIONS,
+            "report_levels": {k: {"label": v[0], "audience": v[1], "description": v[2]} for k, v in REPORT_LEVELS.items()},
             "flows": all_flows(), "settings": _public_settings(),
             "vuln_help": {"site": vuln_intel.CVEDETAILS_SITE_URL, "docs": vuln_intel.CVEDETAILS_DOCS_URL,
                           "steps": vuln_intel.CVEDETAILS_INSTRUCTIONS, "false_positives": vuln_intel.FALSE_POSITIVE_NOTICE,
@@ -122,13 +123,15 @@ def remove_result(scan_id: str) -> dict[str, bool]:
 
 
 @app.get("/api/results/{scan_id}/report.{fmt}")
-def report(scan_id: str, fmt: str, download: int = 0):
+def report(scan_id: str, fmt: str, download: int = 0, nivel: str = "", parte: str = ""):
     r = storage.load_result(scan_id)
     if not r:
         raise HTTPException(404, "Análise não encontrada.")
     settings = storage.load_settings()
-    options, org = settings["report"], settings.get("organization", "")
-    name = f"footprint-{r['scan_id']}.{fmt}"
+    options = {**settings["report"], "level": report_level(nivel or settings["report"].get("level")),
+               "part": parte or "falhas"}       # o detalhado tem 2 relatórios: falhas e configurações corretas
+    org = settings.get("organization", "")
+    name = f"{builder.report_stem(r, options, 'footprint-')}.{fmt}"
     disp = {"Content-Disposition": f'{"attachment" if download else "inline"}; filename="{name}"'}
     if fmt == "html":
         return HTMLResponse(builder.render_html(r, options, org), headers=disp if download else None)
@@ -137,7 +140,7 @@ def report(scan_id: str, fmt: str, download: int = 0):
     if fmt == "json":
         return Response(builder.render_json(r, options), headers=disp, media_type="application/json")
     if fmt == "pdf":
-        path = storage.REPORTS_DIR / f"{r['scan_id']}.pdf"
+        path = storage.REPORTS_DIR / f"{builder.report_stem(r, options)}.pdf"
         builder.render_pdf(r, options, path, org)
         return FileResponse(path, media_type="application/pdf", headers=disp)
     raise HTTPException(400, "Formato desconhecido.")
@@ -149,7 +152,7 @@ def email_result(scan_id: str, payload: dict = Body(default={})) -> dict[str, An
     if not r:
         raise HTTPException(404, "Análise não encontrada.")
     settings = storage.load_settings()
-    options = settings["report"]
+    options = {**settings["report"], "level": report_level(payload.get("nivel") or settings["report"].get("level"))}
     paths = builder.generate_reports(r, options, settings.get("organization", ""))
     try:
         sent = send_report(settings["smtp"], payload.get("to") or options.get("email_to", ""), r, list(paths.values()))
@@ -357,6 +360,8 @@ def save_settings(payload: dict = Body(...)) -> dict[str, Any]:
             "email_enabled": bool(rep.get("email_enabled")),
             "email_to": str(rep.get("email_to", ""))[:500],
             "min_severity": rep.get("min_severity") if rep.get("min_severity") in ("alta", "media", "baixa") else "baixa",
+            "level": report_level(rep.get("level") or s["report"].get("level")),
+            "ask_level": bool(rep.get("ask_level", s["report"].get("ask_level", True))),
         }
         if s["report"]["email_enabled"] and not s["report"]["email_to"].strip():
             raise HTTPException(400, "Indique o endereço para onde enviar o relatório.")

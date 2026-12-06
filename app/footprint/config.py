@@ -25,7 +25,11 @@ MODULES: dict[str, str] = {
     "source": "Código-fonte: meta, comentários, e-mails, telefones, formulários, scripts, cookies",
     "urls": "URLs e ficheiros: diretorias, parâmetros, endpoints, subdomínios, ficheiros sensíveis",
     "crawler": "Crawler/spider: percorre o site e lê metadados de documentos (PDF/Office)",
-    "dns": "DNS: registos, servidores de nomes e teste de transferência de zona (AXFR)",
+    "dns": "DNS: registos, DNS inverso (PTR), servidores de nomes e teste de transferência de zona (AXFR)",
+    "whois": "WHOIS do domínio: titular, contactos, registrar, servidores de nomes e datas (RDAP ou whois)",
+    "rede": "Rede: dono de cada IP, network range, ASN e RIR (RDAP de IP e RIPEstat)",
+    "motores": "Motores de pesquisa: o que o Shodan já sabe dos IPs (InternetDB) e ligações para Censys/Netcraft",
+    "competitiva": "Informação competitiva: fundação, liderança, sede e setor (Wikidata), histórico do site (archive.org)",
     "active": "Verificação ativa: robots.txt, sitemap.xml, security.txt, humans.txt, página 404",
     "ports": "Análise de IP: varrimento de portas (nmap) sobre os IPs encontrados — mais intrusivo, pede confirmação",
 }
@@ -99,8 +103,17 @@ PRESETS: dict[str, dict[str, Any]] = {
     },
     "dns-infra": {
         "label": "DNS e infraestrutura",
-        "description": "Foco em DNS, transferência de zona e cabeçalhos do servidor.",
-        "modules": ["dns", "http", "active"],
+        "description": "Foco em DNS (incluindo PTR e transferência de zona), WHOIS, dono dos IPs e network range, "
+                       "o que o Shodan já sabe dos IPs e cabeçalhos do servidor.",
+        "modules": ["dns", "whois", "rede", "motores", "http", "active"],
+        "crawl_depth": 0,
+        "crawl_max_pages": 1,
+    },
+    "informacao-publica": {
+        "label": "Informação pública (WHOIS, rede, Shodan, competitiva)",
+        "description": "Só fontes públicas, quase sem tocar no alvo: WHOIS, DNS, dono dos IPs e network range, "
+                       "Shodan e informação competitiva sobre a organização.",
+        "modules": ["dns", "whois", "rede", "motores", "competitiva"],
         "crawl_depth": 0,
         "crawl_max_pages": 1,
     },
@@ -139,12 +152,38 @@ REPORT_SECTIONS: dict[str, str] = {
     "source": "Informação do código-fonte (e-mails, nomes, comentários...)",
     "urls": "URLs, parâmetros e ficheiros",
     "crawler": "Resultados do crawler e metadados de documentos",
-    "dns": "Registos DNS e transferência de zona",
+    "dns": "Registos DNS, DNS inverso (PTR) e transferência de zona",
+    "whois": "WHOIS do domínio (titular, contactos, registrar, datas)",
+    "rede": "Rede: dono dos IPs, network range, ASN e RIR",
+    "motores": "Motores de pesquisa (Shodan, Censys, Netcraft)",
+    "competitiva": "Informação competitiva (quando, como, quem, onde)",
     "active": "Verificação ativa de ficheiros do servidor",
     "ports": "Varrimento de portas: serviços e versões expostos nos IPs",
     "vulns": "Vulnerabilidades (CVE) priorizadas, exploits públicos, correções e plano de remediação",
     "metodologia": "Metodologia e âmbito da análise",
 }
+
+# Níveis do relatório: o detalhado é para a equipa de TI, o simplificado para a direção e os RH.
+# chave -> (nome, para quem, o que traz)
+REPORT_LEVELS: dict[str, tuple[str, str, str]] = {
+    "detalhado": ("Detalhado", "para a equipa de TI",
+                  "Gera 2 relatórios: possíveis falhas (para cada achado, o risco, a ferramenta, o comando usado e de "
+                  "onde vieram os IPs, portas e versões) e configurações corretas (o que está bem, com o comando e o "
+                  "excerto do output que o comprovam)."),
+    "simplificado": ("Simplificado", "para a direção e os RH",
+                     "Linguagem simples, sem comandos nem termos técnicos: o nível de risco, o que foi encontrado por "
+                     "temas e as ações recomendadas, com um responsável para cada uma."),
+}
+DEFAULT_REPORT_LEVEL = "detalhado"
+
+
+def report_level(value: Any) -> str:
+    """Normaliza o nível do relatório (aceita "detalhado"/"simplificado" e abreviaturas; o resto vira o omissão)."""
+    v = str(value or "").strip().lower()
+    for key in REPORT_LEVELS:
+        if v and key.startswith(v[:4]):
+            return key
+    return DEFAULT_REPORT_LEVEL
 
 
 @dataclass

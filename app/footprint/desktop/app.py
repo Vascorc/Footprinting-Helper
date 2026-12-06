@@ -15,8 +15,9 @@ from PySide6.QtCore import (QEasingCurve, QEvent, QLockFile, QObject, QPoint, QP
                             QTimer, QUrl, Signal)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QIcon, QKeySequence, QPainter,
-                           QPalette, QPixmap, QShortcut)
-from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDateEdit, QDialog,
+                           QPalette, QPixmap, QShortcut, QTextCharFormat, QTextCursor)
+from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QCommandLinkButton,
+                               QDateEdit, QDialog,
                                QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGraphicsDropShadowEffect, QGridLayout, QGroupBox, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
                                QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
@@ -24,10 +25,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication
                                QTimeEdit, QVBoxLayout, QWidget)
 
 from .. import __version__, storage
-from ..config import DATA_DIR, MODULES, PortScanOptions, REPORT_SECTIONS
-from .. import cmdlog
+from ..config import DATA_DIR, MODULES, PortScanOptions, REPORT_LEVELS, REPORT_SECTIONS, report_level
+from .. import cmdlog, tools_catalog
 from ..engine import vuln_intel
 from ..engine.email_analysis import analyze_email
+from ..engine.provenance import finding_fact, finding_risk, refresh_findings
 from ..engine.port_scan import PORT_PRESETS, RAJADA_WARNING, RISKY_PORTS, TIMING_LABELS, capabilities as port_scan_capabilities, preview_command
 from ..engine.scan import _collect_target_ips
 from ..pipeline import all_flows, config_for, jobs
@@ -44,6 +46,7 @@ AUTH_TEXT = "Confirmo que estes sistemas são da minha organização ou que tenh
 
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
+README = Path(__file__).resolve().parents[3] / "README.md"
 
 
 def logo_pixmap(size: int) -> QPixmap:
@@ -132,7 +135,8 @@ BADGES = {"Alta": "alta", "Média": "media", "Baixa": "baixa", "Concluída": "ok
 # Nomes legíveis dos passos (o identificador técnico aparece em segundo plano).
 STEP_NAMES = {"http": "Cabeçalhos HTTP", "tech": "Tecnologias", "source": "Código-fonte", "urls": "URLs e ficheiros",
               "crawler": "Crawler e documentos", "dns": "DNS", "active": "Ficheiros públicos do servidor",
-              "ports": "Portas (análise de IP)"}
+              "ports": "Portas (análise de IP)", "whois": "WHOIS do domínio", "rede": "Rede (dono dos IPs e network range)",
+              "motores": "Motores de pesquisa (Shodan)", "competitiva": "Informação competitiva"}
 
 
 def _ui_icons(dark: bool) -> tuple[str, str]:
@@ -376,8 +380,9 @@ class Pages(QObject):
         self.sidebar_layout, self.stack = sidebar_layout, stack
         self.buttons: list[QPushButton] = []
         self.titles: list[str] = []
+        self.extra: dict[str, int] = {}   # páginas sem botão na barra lateral (abertas pelo menu de conta)
 
-    def addTab(self, widget: QWidget, title: str, subtitle: str = "", header: bool = True) -> None:  # noqa: N802
+    def _page(self, widget: QWidget, title: str, subtitle: str, header: bool) -> int:
         flatten(widget)
         page = QWidget()
         page.setObjectName("content")
@@ -394,7 +399,10 @@ class Pages(QObject):
             lay.addWidget(sub)
             lay.addSpacing(12)
         lay.addWidget(widget, 1)
-        index = self.stack.addWidget(page)
+        return self.stack.addWidget(page)
+
+    def addTab(self, widget: QWidget, title: str, subtitle: str = "", header: bool = True) -> None:  # noqa: N802
+        index = self._page(widget, title, subtitle, header)
         btn = QPushButton(title)
         btn.setObjectName("nav")
         btn.setCheckable(True)
@@ -404,6 +412,21 @@ class Pages(QObject):
         self.sidebar_layout.addWidget(btn)
         self.buttons.append(btn)
         self.titles.append(title)
+
+    def addPage(self, widget: QWidget, title: str, subtitle: str = "") -> None:  # noqa: N802
+        """Página fora da barra lateral (Ajuda, Ferramentas usadas): não conta como separador."""
+        self.extra[title] = self._page(widget, title, subtitle, True)
+
+    def showPage(self, title: str) -> None:  # noqa: N802
+        for b in self.buttons:              # nenhum separador fica marcado enquanto se vê uma página extra
+            b.setAutoExclusive(False)
+            b.setChecked(False)
+            b.setAutoExclusive(True)
+        self.stack.setCurrentIndex(self.extra[title])
+
+    def currentPage(self) -> str:  # noqa: N802
+        index = self.stack.currentIndex()
+        return next((t for t, i in self.extra.items() if i == index), None) or self.titles[index]
 
     def setCurrentIndex(self, index: int) -> None:  # noqa: N802
         self.buttons[index].setChecked(True)
@@ -492,7 +515,7 @@ class AccountButton(QPushButton):
 
 
 class AccountMenu(QWidget):
-    """Menu flutuante por cima do botão de conta: Definições, Tema, Ajuda e Sair. Fecha com Esc ou clique fora."""
+    """Menu flutuante por cima do botão de conta: Definições, Tema, Ajuda, Ferramentas usadas e Sair. Fecha com Esc ou clique fora."""
     closed = Signal()
 
     def __init__(self, window: "MainWindow") -> None:
@@ -554,6 +577,7 @@ class AccountMenu(QWidget):
         tl.addWidget(segment)
         lay.addWidget(theme_row)
         lay.addWidget(self._item("", "Ajuda", "", lambda: self._run(window.open_help)))
+        lay.addWidget(self._item("", "Ferramentas usadas", "", lambda: self._run(window.open_tools)))
         lay.addWidget(self._sep())
         lay.addWidget(self._item("", "Sair", "", lambda: self._run(window.quit)))
         self.anim = QPropertyAnimation(self, b"windowOpacity", self)
@@ -763,8 +787,10 @@ def make_table(headers: list[str], stretch: int | list[int] = -1) -> QTableWidge
     t.setFocusPolicy(Qt.NoFocus)
     t.setFrameShape(QFrame.NoFrame)
     t.setWordWrap(True)
+    t.setTextElideMode(Qt.ElideNone)          # texto completo, com quebra de linha (nunca "…")
     t.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
     h = t.horizontalHeader()
+    h.sectionResized.connect(lambda *_: t.resizeRowsToContents())
     h.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
     h.setHighlightSections(False)
     h.setSectionResizeMode(QHeaderView.ResizeToContents)
@@ -1503,7 +1529,7 @@ class FindingsView(QWidget):
         for k, b in self.filters.items():
             b.setText(labels[k])
             b.setEnabled(k == "todas" or counts.get(k, 0) > 0)
-        fill(self.table, [[SEV[f["severity"]], f.get("area", ""), f.get("text", "")] for f in self.findings])
+        fill(self.table, [[SEV[f["severity"]], f.get("area", ""), finding_fact(f)] for f in self.findings])
         self.empty.setText(empty_text)
         has = bool(self.findings)
         self.empty.setVisible(not has)
@@ -1538,7 +1564,9 @@ class FindingsView(QWidget):
         color = SEV_COLORS.get(f.get("severity"), THEME["muted"])
         self.detail.setText(f"<p style='margin:0'><b style='color:{color}'>{SEV[f['severity']]}</b> "
                             f"<span style='color:{THEME['muted']}'>{_esc(f.get('area'))}</span></p>"
-                            f"<p style='margin:6px 0 0'>{_esc(f.get('text'))}</p>"
+                            f"<p style='margin:6px 0 0'>{_esc(finding_fact(f))}</p>"
+                            + (f"<p style='margin:10px 0 0'><b>Porque é um risco</b><br>{_esc(finding_risk(f))}</p>"
+                               if finding_risk(f) else "") +
                             f"<p style='margin:10px 0 0'><b>Como corrigir</b><br>{_esc(f.get('fix') or 'Sem recomendação específica.')}</p>")
 
 
@@ -1615,6 +1643,53 @@ def open_ports_rows(hosts: list[dict[str, Any]]) -> list[list[Any]]:
             rows.append([h["ip"], f"{mark}{p['port']}/{p['protocol']}", p.get("service") or "-",
                          " ".join(x for x in (p.get("product"), p.get("version")) if x) or "-"])
     return rows
+
+
+class ReportLevelDialog(QDialog):
+    """Pergunta que relatório gerar: detalhado (equipa de TI) ou simplificado (direção e RH)."""
+
+    TEXT = {"detalhado": "Gera 2 relatórios: possíveis falhas (para cada achado, o risco, a ferramenta, o comando e "
+                         "de onde vieram os IPs e portas) e configurações corretas (o que está bem, com o comando e o "
+                         "excerto do output que o comprovam).",
+            "simplificado": "Linguagem simples, sem comandos: o nível de risco, o que foi encontrado por temas e as "
+                            "ações a tomar, com um responsável para cada uma (cerca de 3 páginas)."}
+
+    def __init__(self, parent: QWidget | None = None, default: str = "detalhado") -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Que relatório quer gerar?")
+        self.setObjectName("settingsDialog")
+        self.choice: str | None = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 16)
+        lay.setSpacing(8)
+        title = QLabel("Que relatório quer gerar?")
+        title.setObjectName("cardTitle")
+        lay.addWidget(title)
+        self.buttons: dict[str, QCommandLinkButton] = {}
+        for key, (name, audience, _desc) in REPORT_LEVELS.items():
+            b = QCommandLinkButton(f"{name}: {audience}", self.TEXT[key])
+            b.setAccessibleName(f"{name}: {audience}")
+            b.clicked.connect(lambda _=False, k=key: self.pick(k))
+            self.buttons[key] = b
+            lay.addWidget(b)
+        self.buttons[report_level(default)].setDefault(True)
+        self.buttons[report_level(default)].setFocus()
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.cancel = QPushButton("Cancelar")
+        self.cancel.clicked.connect(self.reject)
+        row.addWidget(self.cancel)
+        lay.addLayout(row)
+        self.resize(520, 0)
+
+    def pick(self, key: str) -> None:
+        self.choice = key
+        self.accept()
+
+    @classmethod
+    def ask(cls, parent: QWidget | None, default: str = "detalhado") -> str | None:
+        dlg = cls(parent, default)
+        return dlg.choice if dlg.exec() == QDialog.Accepted else None
 
 
 class PortScanDialog(QDialog):
@@ -1826,6 +1901,9 @@ class MainWindow(QMainWindow):
                              ("Agendamento", self.tab_schedule), ("Fluxos de procura", self.tab_flows),
                              ("Analisar e-mail", self.tab_email)):
             self.tabs.addTab(build(), title, subtitles[title], header=title != "Início")
+        self.tabs.addPage(self.page_help(), "Ajuda", "Como instalar, usar e o que cada módulo analisa.")
+        self.tabs.addPage(self.page_tools(), "Ferramentas usadas",
+                          "O que a aplicação usa por trás para identificar cada coisa, como o faz e a quem faz pedidos.")
         self.tabs.currentChanged.connect(self.on_tab)
         align_forms(stack)
         sl.addStretch(1)
@@ -1961,6 +2039,7 @@ class MainWindow(QMainWindow):
             if self.current_result:
                 self.show_result(self.current_result)
             self.refresh_home()           # as barras de exposição usam as cores do tema
+            self.load_help()              # as ligações da ajuda usam a cor de destaque do tema
 
     def toggle_theme(self) -> None:
         self.set_theme("light" if self.dark else "dark")
@@ -1999,11 +2078,124 @@ class MainWindow(QMainWindow):
         d.activateWindow()
 
     def open_help(self) -> None:
-        readme = Path(__file__).resolve().parents[3] / "README.md"
-        if readme.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(readme)))
+        self.load_help()                    # relê o README, caso tenha mudado
+        self.tabs.showPage("Ajuda")
+
+    def open_tools(self) -> None:
+        self.tabs.showPage("Ferramentas usadas")
+
+    # ------------------------------------------------- páginas de ajuda e de ferramentas usadas
+    def page_help(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        top = QHBoxLayout()
+        top.addWidget(hint("Este texto é o README.md da aplicação."), 1)
+        tools_btn = QPushButton("Ver ferramentas usadas")
+        tools_btn.setCursor(Qt.PointingHandCursor)
+        tools_btn.clicked.connect(self.open_tools)
+        top.addWidget(tools_btn)
+        lay.addLayout(top)
+        frame, fl = card()
+        self.help_view = QTextBrowser()
+        self.help_view.setOpenExternalLinks(True)
+        self.help_view.setObjectName("helpView")
+        fl.addWidget(self.help_view)
+        lay.addWidget(frame, 1)
+        self.load_help()
+        return w
+
+    def load_help(self) -> None:
+        # As ligações na cor de destaque do tema (o azul por omissão quase não se lê no tema escuro).
+        if README.exists():
+            self.help_view.setMarkdown(README.read_text(encoding="utf-8", errors="replace"))
         else:
-            self.info("Ajuda: corra 'footprint --help' na linha de comandos.")
+            self.help_view.setMarkdown("# Ajuda\n\nNão foi encontrado o README.md da aplicação. "
+                                       "Na linha de comandos, `footprint -h` mostra todas as opções.")
+        # O Markdown fixa o azul por omissão nas ligações, que quase não se lê no tema escuro: usar o destaque do tema.
+        doc = self.help_view.document()
+        link = QTextCharFormat()
+        link.setForeground(QColor(THEME["accent"]))
+        block = doc.begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                if frag.isValid() and frag.charFormat().isAnchor():
+                    cur = QTextCursor(doc)
+                    cur.setPosition(frag.position())
+                    cur.setPosition(frag.position() + frag.length(), QTextCursor.KeepAnchor)
+                    cur.mergeCharFormat(link)
+                it += 1
+            block = block.next()
+
+    def page_tools(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        filters, fl = card()
+        fl.setSpacing(8)
+        search_row = QHBoxLayout()
+        self.tools_search = QLineEdit()
+        self.tools_search.setPlaceholderText("Pesquisar (ex.: nmap, subdomínios, metadados, crt.sh)")
+        self.tools_search.setClearButtonEnabled(True)
+        self.tools_search.textChanged.connect(self.filter_tools)
+        search_row.addWidget(self.tools_search, 1)
+        self.tools_kind = QComboBox()
+        self.tools_kind.addItems(["Todos os tipos", *tools_catalog.KINDS])
+        self.tools_kind.currentIndexChanged.connect(self.filter_tools)
+        search_row.addWidget(self.tools_kind)
+        fl.addLayout(search_row)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(6)
+        self.tools_area_buttons: dict[str, QPushButton] = {}
+        for i, area in enumerate(["Todas", *tools_catalog.AREAS]):
+            n = len(tools_catalog.TOOLS) if area == "Todas" else sum(t["area"] == area for t in tools_catalog.TOOLS)
+            b = pill(f"{area} ({n})")
+            b.setAutoExclusive(True)
+            b.clicked.connect(self.filter_tools)
+            grid.addWidget(b, i // 4, i % 4)
+            self.tools_area_buttons[area] = b
+        self.tools_area_buttons["Todas"].setChecked(True)
+        fl.addLayout(grid)
+        self.tools_count = hint("")
+        fl.addWidget(self.tools_count)
+        lay.addWidget(filters)
+
+        body = QWidget()
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(10)
+        self.tools_cards: list[tuple[dict[str, str], QFrame]] = []
+        for tool in tools_catalog.TOOLS:
+            frame, cl = card(tool["name"])
+            cl.setSpacing(6)
+            cl.addWidget(hint(f"{tool['area']}  ·  {tool['kind']}  ·  {tool['module']}"))
+            for label, key in (("O que identifica", "finds"), ("Como", "how"), ("A quem faz pedidos", "contacts"),
+                               ("Equivale a", "equivalent")):
+                text = QLabel(f"<b>{label}:</b> {_esc(tool[key])}")
+                text.setWordWrap(True)
+                text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                cl.addWidget(text)
+            bl.addWidget(frame)
+            self.tools_cards.append((tool, frame))
+        self.tools_empty = hint("Nenhuma ferramenta corresponde ao filtro.")
+        bl.addWidget(self.tools_empty)
+        bl.addStretch(1)
+        lay.addWidget(scrollable(body), 1)
+        self.filter_tools()
+        return w
+
+    def filter_tools(self, *_args) -> None:
+        area = next((a for a, b in self.tools_area_buttons.items() if b.isChecked()), "Todas")
+        kind = self.tools_kind.currentText()
+        shown = 0
+        for tool, frame in self.tools_cards:
+            visible = tools_catalog.matches(tool, area, self.tools_search.text()) and (
+                kind == "Todos os tipos" or tool["kind"] == kind)
+            frame.setVisible(visible)
+            shown += visible
+        self.tools_empty.setVisible(shown == 0)
+        self.tools_count.setText(f"{shown} de {len(self.tools_cards)} ferramentas")
 
     def go_to(self, title: str) -> None:
         self.tabs.setCurrentIndex(self.tabs.titles.index(title))
@@ -2442,7 +2634,8 @@ class MainWindow(QMainWindow):
         self.flow_editing_key: str | None = None
         self.flow_mods: dict[str, QCheckBox] = {}
         groups = (("Site", ("http", "tech", "source", "urls", "crawler", "active")),
-                  ("Infraestrutura", ("dns",)),
+                  ("Infraestrutura", ("dns", "whois", "rede", "motores")),
+                  ("Organização", ("competitiva",)),
                   ("Análise de IP (intrusiva)", ("ports",)))
         grouped = [k for _, keys in groups for k in keys]
         groups += (("Outros", tuple(k for k in MODULES if k not in grouped)),)
@@ -2892,7 +3085,16 @@ class MainWindow(QMainWindow):
         fl.addStretch(1)
         form.addRow("Formatos:", fw)
         fw.setToolTip("Formatos gerados no fim de cada análise.")
+        self.rep_level = QComboBox()
+        for key, (name, audience, desc) in REPORT_LEVELS.items():
+            self.rep_level.addItem(f"{name}: {audience}", key)
+            self.rep_level.setItemData(self.rep_level.count() - 1, desc, Qt.ToolTipRole)
+        form.addRow("Tipo de relatório por omissão:", self.rep_level)
         b.addLayout(form)
+        self.rep_ask_level = QCheckBox("Perguntar sempre ao gerar ou descarregar")
+        self.rep_ask_level.setToolTip("Se estiver desligado, usa o tipo por omissão. As análises agendadas e "
+                                      "automáticas usam sempre o tipo por omissão.")
+        b.addWidget(self.rep_ask_level)
 
         mbox, m = card("Enviar o relatório no fim de cada análise")
         self.rep_mail = QCheckBox("Enviar o relatório por e-mail quando uma análise acabar")
@@ -2914,6 +3116,8 @@ class MainWindow(QMainWindow):
         for key, cb in self.rep_formats.items():
             cb.setChecked(key in rep["formats"])
         self.rep_sev.setCurrentIndex(max(0, self.rep_sev.findData(rep.get("min_severity", "baixa"))))
+        self.rep_level.setCurrentIndex(max(0, self.rep_level.findData(report_level(rep.get("level")))))
+        self.rep_ask_level.setChecked(bool(rep.get("ask_level", True)))
         self.rep_mail.setChecked(bool(rep.get("email_enabled")))
         self.rep_to.setText(rep.get("email_to", ""))
         self.rep_smtp_hint.setText(f"Envia através de {s['smtp']['host']}." if s["smtp"].get("host")
@@ -2923,7 +3127,16 @@ class MainWindow(QMainWindow):
         return {"sections": [k for k, cb in self.rep_sections.items() if cb.isChecked()],
                 "formats": [k for k, cb in self.rep_formats.items() if cb.isChecked()] or ["pdf"],
                 "min_severity": self.rep_sev.currentData(), "email_enabled": self.rep_mail.isChecked(),
-                "email_to": self.rep_to.text().strip()}
+                "email_to": self.rep_to.text().strip(), "level": self.rep_level.currentData() or "detalhado",
+                "ask_level": self.rep_ask_level.isChecked()}
+
+    def ask_report_level(self) -> str | None:
+        """O nível do relatório a gerar: pergunta (se as definições o pedirem) ou usa o por omissão. None = cancelado."""
+        rep = storage.load_settings()["report"]
+        default = report_level(rep.get("level"))
+        if not rep.get("ask_level", True):
+            return default
+        return ReportLevelDialog.ask(self, default)
 
     # -------------------------------------------------------------- resultados
     def tab_results(self) -> QWidget:
@@ -3040,11 +3253,36 @@ class MainWindow(QMainWindow):
         self.res_vulns = VulnView()
         self.res_report = QTextBrowser()
         self.res_report.setOpenExternalLinks(True)
+        self.res_report_box = QWidget()
+        rbl = QVBoxLayout(self.res_report_box)
+        rbl.setContentsMargins(0, 6, 0, 0)
+        lvl_row = QHBoxLayout()
+        lvl_row.addWidget(QLabel("Tipo de relatório:"))
+        self.res_level_buttons: dict[str, QPushButton] = {}
+        # O detalhado tem dois relatórios (possíveis falhas e configurações corretas); o simplificado, um.
+        views = [("detalhado", "Detalhado: possíveis falhas", REPORT_LEVELS["detalhado"][2]),
+                 ("configuracoes", "Detalhado: configurações corretas",
+                  "O que foi analisado e está bem configurado, com o comando usado, o excerto do output e a origem dos "
+                  "valores usados no comando."),
+                 ("simplificado", "Simplificado (direção e RH)", REPORT_LEVELS["simplificado"][2])]
+        for key, label, desc in views:
+            pb = pill(label)
+            pb.setAutoExclusive(True)
+            pb.setToolTip(desc)
+            pb.clicked.connect(lambda _=False, k=key: self.set_report_level(k))
+            self.res_level_buttons[key] = pb
+            lvl_row.addWidget(pb)
+        lvl_row.addStretch(1)
+        rbl.addLayout(lvl_row)
+        rbl.addWidget(self.res_report, 1)
+        self.res_level = report_level(storage.load_settings()["report"].get("level"))
+        self.res_part = ""
+        self.res_level_buttons[self.res_level].setChecked(True)
         self.res_tabs.addTab(self.res_findings, "Achados")
         self.res_tabs.addTab(self.res_tech_box, "Tecnologias")
         self.res_tabs.addTab(self.res_ports_box, "Portas")
         self.res_tabs.addTab(self.res_vulns, "Vulnerabilidades")
-        self.res_tabs.addTab(self.res_report, "Relatório completo")
+        self.res_tabs.addTab(self.res_report_box, "Relatório completo")
         tabs_card, tl = card()
         tl.setContentsMargins(16, 8, 16, 12)
         tl.addWidget(self.res_tabs)
@@ -3118,9 +3356,23 @@ class MainWindow(QMainWindow):
             self.res_target_buttons.append(b)
         self.res_target_lay.addStretch(1)
         self.res_target_bar.setVisible(len(targets) > 1)
-        s = storage.load_settings()
-        self.res_report.setHtml(builder.render_html(result, s["report"], s.get("organization", ""), css=report_css(self.dark)))
+        self.render_report_tab()
         self.select_target(self.res_target_index)
+
+    def set_report_level(self, level: str) -> None:
+        """Seletor do separador "Relatório completo": mostra o detalhado ou o simplificado."""
+        self.res_part = "configuracoes" if level == "configuracoes" else ""
+        self.res_level = "detalhado" if self.res_part else report_level(level)
+        self.res_level_buttons[self.res_part or self.res_level].setChecked(True)
+        self.render_report_tab()
+
+    def render_report_tab(self) -> None:
+        if not self.current_result:
+            return
+        s = storage.load_settings()
+        options = {**s["report"], "level": self.res_level, "part": self.res_part}
+        self.res_report.setHtml(builder.render_html(self.current_result, options, s.get("organization", ""),
+                                                    css=report_css(self.dark)))
 
     def select_target(self, index: int) -> None:
         self.res_target_index = index
@@ -3167,7 +3419,7 @@ class MainWindow(QMainWindow):
         self.res_scale.setText("Cada achado alto soma 15 pontos, médio 6 e baixo 2. Serve para comparar análises do mesmo alvo."
                                + (f" Estes achados somam {raw} pontos; a escala para nos 100." if raw > 100 else ""))
 
-        findings = s.get("findings", [])
+        findings = refresh_findings(t)                 # análises antigas: textos atuais, sem mudar o JSON
         self.res_findings.set_findings(findings)
         techs = (t.get("tech") or {}).get("technologies", [])
         fill(self.res_tech, [[x["category"], x["name"], x["version"] or "-", f"{x['confidence']}%", "; ".join(x["evidence"])]
@@ -3210,35 +3462,60 @@ class MainWindow(QMainWindow):
         dlg.exec()
         self.show_result(storage.load_result(self.current_result["scan_id"]) or self.current_result)
 
-    def _render(self, fmt: str, path: Path) -> None:
+    def _render(self, fmt: str, path: Path, level: str = "detalhado", part: str = "") -> None:
         s = storage.load_settings()
         org = s.get("organization", "")
+        options = {**s["report"], "level": report_level(level), "part": part}
         if fmt == "pdf":
-            builder.render_pdf(self.current_result, s["report"], path, org)
+            builder.render_pdf(self.current_result, options, path, org)
         elif fmt == "html":
-            path.write_text(builder.render_html(self.current_result, s["report"], org), encoding="utf-8")
+            path.write_text(builder.render_html(self.current_result, options, org), encoding="utf-8")
         elif fmt == "md":
-            path.write_text(builder.render_markdown(self.current_result, s["report"], org), encoding="utf-8")
+            path.write_text(builder.render_markdown(self.current_result, options, org), encoding="utf-8")
         else:
-            path.write_text(builder.render_json(self.current_result, s["report"]), encoding="utf-8")
+            path.write_text(builder.render_json(self.current_result, options), encoding="utf-8")
 
     def save_report(self, fmt: str) -> None:
-        if not self.current_result or not self.confirm_report_download():
+        if not self.current_result:
             return
-        name, _ = QFileDialog.getSaveFileName(self, "Guardar relatório", f"footprint-{self.current_result['scan_id']}.{fmt}",
-                                              f"{fmt.upper()} (*.{fmt})")
+        level = self.ask_report_level()
+        if not level or not self.confirm_report_download():
+            return
+        two = level == "detalhado" and fmt != "json"
+        stem = f"footprint-{self.current_result.get('scan_id', 'relatorio')}_{level}"
+        title = "Guardar os 2 relatórios (nome base)" if two else "Guardar relatório"
+        name, _ = QFileDialog.getSaveFileName(self, title, f"{stem}.{fmt}", f"{fmt.upper()} (*.{fmt})")
         if name:
             try:
-                self._render(fmt, Path(name))
-                self.info(f"Relatório guardado em {name}")
+                saved = []
+                for part, path in self._report_paths(Path(name), level, fmt):
+                    self._render(fmt, path, level, part)
+                    saved.append(str(path))
+                self.info("Relatório guardado em " + " e ".join(saved) if len(saved) == 1 else
+                          "Relatórios guardados em " + " e ".join(saved))
             except OSError as exc:
                 self.error(f"Não foi possível guardar: {exc}")
 
+    @staticmethod
+    def _report_paths(path: Path, level: str, fmt: str) -> list[tuple[str, Path]]:
+        """O detalhado dá 2 ficheiros a partir do nome base: _falhas e _configuracoes-corretas (o JSON, um)."""
+        if level != "detalhado" or fmt == "json":
+            return [("", path)]
+        stem = path.stem
+        for suffix in ("_falhas", "_configuracoes-corretas"):
+            stem = stem[:-len(suffix)] if stem.endswith(suffix) else stem
+        return [("falhas", path.with_name(f"{stem}_falhas{path.suffix}")),
+                ("configuracoes", path.with_name(f"{stem}_configuracoes-corretas{path.suffix}"))]
+
     def open_pdf(self) -> None:
-        if self.current_result and self.confirm_report_download():
-            path = storage.REPORTS_DIR / f"{self.current_result['scan_id']}.pdf"
-            self._render("pdf", path)
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        if not self.current_result:
+            return
+        level = self.ask_report_level()
+        if level and self.confirm_report_download():
+            base = storage.REPORTS_DIR / f"{self.current_result.get('scan_id', 'relatorio')}_{level}.pdf"
+            for part, path in self._report_paths(base, level, "pdf"):     # o detalhado abre os 2 PDF
+                self._render("pdf", path, level, part)
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     def email_result(self) -> None:
         if not self.current_result:
@@ -3247,10 +3524,13 @@ class MainWindow(QMainWindow):
         to, ok = QInputDialog.getText(self, "Enviar por e-mail", "Enviar o relatório para:", text=s["report"].get("email_to", ""))
         if not ok or not to.strip():
             return
+        level = self.ask_report_level()
+        if not level:
+            return
         result = self.current_result
 
         def work() -> list[str]:
-            paths = builder.generate_reports(result, s["report"], s.get("organization", ""))
+            paths = builder.generate_reports(result, {**s["report"], "level": level}, s.get("organization", ""))
             return send_report(s["smtp"], to, result, list(paths.values()))
 
         self.info("A enviar…")

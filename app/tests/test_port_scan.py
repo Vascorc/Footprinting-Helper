@@ -348,6 +348,95 @@ class TargetNormalization(unittest.TestCase):
         self.assertEqual(len(ips), 5)
         self.assertTrue(any("limitado" in w for w in warnings))
 
+    def test_hostname_prefers_ipv4_when_resolver_lists_ipv6_first(self):
+        async def fake(_host):
+            return ["2600:3c01::f03c:91ff:fe18:bb2f", "45.33.32.156"]
+        with mock.patch.object(ps, "resolve_ips", fake):
+            ips, _ = run(ps.normalize_targets(["scanme.exemplo"], max_targets=10))
+        self.assertEqual(ips, ["45.33.32.156"])
+
+    def test_hostname_with_only_ipv6_keeps_ipv6(self):
+        async def fake(_host):
+            return ["2001:db8::1"]
+        with mock.patch.object(ps, "resolve_ips", fake):
+            ips, _ = run(ps.normalize_targets(["so-v6.exemplo"], max_targets=10))
+        self.assertEqual(ips, ["2001:db8::1"])
+
+    def test_split_by_family(self):
+        self.assertEqual(ps.split_by_family(["1.2.3.4", "::1", "5.6.7.8"]), [(["1.2.3.4", "5.6.7.8"], False), (["::1"], True)])
+        self.assertEqual(ps.split_by_family(["2001:db8::1"]), [(["2001:db8::1"], True)])
+        self.assertEqual(ps.split_by_family([]), [])
+
+
+class NmapFamiliesAndZeroHosts(unittest.TestCase):
+    """O nmap não mistura IPv4 e IPv6, o IPv6 precisa de -6 e "0 hosts scanned" sai com código 0."""
+
+    def _fake_once(self, calls, fail_v6=False):
+        async def once(_path, args, targets, _timeout):
+            calls.append((list(args), list(targets)))
+            if fail_v6 and "-6" in args:
+                raise ps.PortScanError("O nmap não analisou nenhum alvo (0 hosts)")
+            return {"hosts": [{"ip": t, "mac": None, "status": "up", "ports": [], "os_guesses": []} for t in targets],
+                    "command": ["nmap", *args, *targets], "output_files": []}
+        return once
+
+    def test_ipv4_and_ipv6_run_in_separate_commands_with_dash_6(self):
+        calls = []
+        with mock.patch.object(ps, "nmap_path", return_value="nmap"), \
+                mock.patch.object(ps, "_run_nmap_once", self._fake_once(calls)):
+            result = run(ps.run_nmap(PortScanOptions(preset="conhecidas"), ["1.2.3.4", "2001:db8::1"]))
+        self.assertEqual(len(calls), 2)
+        (args4, t4), (args6, t6) = calls
+        self.assertEqual((t4, t6), (["1.2.3.4"], ["2001:db8::1"]))
+        self.assertNotIn("-6", args4)
+        self.assertIn("-6", args6)
+        self.assertEqual({h["ip"] for h in result["hosts"]}, {"1.2.3.4", "2001:db8::1"})
+
+    def test_failed_family_becomes_warning_when_the_other_worked(self):
+        calls = []
+        with mock.patch.object(ps, "nmap_path", return_value="nmap"), \
+                mock.patch.object(ps, "_run_nmap_once", self._fake_once(calls, fail_v6=True)):
+            result = run(ps.run_nmap(PortScanOptions(preset="conhecidas"), ["1.2.3.4", "2001:db8::1"]))
+        self.assertEqual([h["ip"] for h in result["hosts"]], ["1.2.3.4"])
+        self.assertTrue(any("0 hosts" in w for w in result["warnings"]))
+
+    def test_single_family_failure_is_an_error(self):
+        calls = []
+        with mock.patch.object(ps, "nmap_path", return_value="nmap"), \
+                mock.patch.object(ps, "_run_nmap_once", self._fake_once(calls, fail_v6=True)):
+            with self.assertRaises(ps.PortScanError):
+                run(ps.run_nmap(PortScanOptions(preset="conhecidas"), ["2001:db8::1"]))
+
+    def test_zero_hosts_detection(self):
+        self.assertTrue(ps.nmap_scanned_nothing("", "WARNING: No targets were specified, so 0 hosts scanned."))
+        self.assertTrue(ps.nmap_scanned_nothing("", "Nmap done: 0 IP addresses (0 hosts up) scanned in 0.05 seconds"))
+        self.assertTrue(ps.nmap_scanned_nothing('<runstats><hosts up="0" down="0" total="0"/></runstats>', ""))
+        self.assertFalse(ps.nmap_scanned_nothing('<hosts up="1" down="0" total="1"/>',
+                                                 "Nmap done: 1 IP address (1 host up) scanned in 367.43 seconds"))
+        self.assertFalse(ps.nmap_scanned_nothing("", "Nmap done: 10 IP addresses (0 hosts up) scanned"))
+
+    def test_run_once_raises_when_nmap_scans_nothing_with_exit_code_0(self):
+        # Um "nmap" falso que imita o caso real: avisa no stderr, diz 0 hosts e sai com 0.
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "fake_nmap.py"
+            script.write_text("import sys\nsys.stderr.write('looks like an IPv6 target specification -- you have to "
+                              "use the -6 option.\\nWARNING: No targets were specified, so 0 hosts scanned.\\n')\n"
+                              "print('Nmap done: 0 IP addresses (0 hosts up) scanned in 0.01 seconds')\n",
+                              encoding="utf-8")
+
+            async def go():
+                real_exec = asyncio.create_subprocess_exec
+
+                async def fake_exec(_path, *args, **kw):
+                    return await real_exec(sys.executable, str(script), *args, **kw)
+                with mock.patch.object(ps.asyncio, "create_subprocess_exec", fake_exec), \
+                        mock.patch.object(ps.cmdlog, "write", return_value=None):
+                    return await ps._run_nmap_once("nmap", ["-Pn"], ["2001:db8::1"], 30)
+            with self.assertRaises(ps.PortScanError) as ctx:
+                run(go())
+            self.assertIn("0 hosts", str(ctx.exception))
+            self.assertIn("-6", str(ctx.exception))
+
 
 class EndToEndScanIps(unittest.TestCase):
     def test_scan_ips_without_nmap_uses_internal_engine(self):

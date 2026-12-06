@@ -86,6 +86,12 @@ no menu Ficheiro. Esse comportamento desliga-se nas Definições. Separadores:
 | Analisar e-mail | Analisar o cabeçalho de uma mensagem ou um ficheiro `.eml`. |
 | Definições | Nome da organização e servidor SMTP. |
 
+No menu da conta (canto inferior esquerdo) estão também duas páginas que abrem dentro da aplicação:
+**Ajuda**, com este README, e **Ferramentas usadas**, que mostra com que ferramenta (biblioteca, programa externo,
+serviço online ou técnica própria) a aplicação identifica cada coisa, como o faz, a quem faz pedidos e a ferramenta
+clássica equivalente, com filtros por área (DNS, portas, e-mail…) e pesquisa. O catálogo está em
+`app/footprint/tools_catalog.py`; atualize-o quando um módulo passar a usar outra ferramenta.
+
 ### Linha de comandos
 
 ```
@@ -130,7 +136,11 @@ computador; em alternativa, defina a variável de ambiente `FOOTPRINT_SMTP_PASSW
 | `source` | Meta author e generator, comentários HTML com alertas (credenciais, IPs, caminhos, SQL), e-mails (incluindo ofuscados e protegidos pelo Cloudflare), telefones, nomes, formulários, scripts (SRI, source maps) e flags dos cookies. |
 | `urls` | Árvore de diretorias, parâmetros (os que merecem revisão ficam assinalados), ficheiros por tipo (backups, configuração, documentos), endpoints XHR/fetch, subdomínios, domínios externos e links para urlscan.io, crt.sh, Wayback Machine, BuiltWith e pesquisas Google. |
 | `crawler` | Percorre o site respeitando o `robots.txt`, opcionalmente com renderização de JavaScript, recolhe contactos e lê os metadados de PDF, DOCX, XLSX, PPTX e ODT (autor, software, empresa, utilizadores em caminhos). |
-| `dns` | Registos A, AAAA, MX, NS, TXT, SOA, CAA e CNAME, avaliação de SPF e DMARC, teste de transferência de zona (AXFR) em cada servidor de nomes, serviços revelados por registos TXT e subdomínios em Certificate Transparency (crt.sh). |
+| `dns` | Registos A, AAAA, MX, NS, TXT, SOA, CAA e CNAME, DNS inverso (PTR) dos IPs, avaliação de SPF e DMARC, teste de transferência de zona (AXFR) em cada servidor de nomes, serviços revelados por registos TXT e subdomínios em Certificate Transparency (crt.sh). |
+| `whois` | WHOIS do domínio: registrar, titular e contactos, servidores de nomes, estado e datas de criação, atualização e expiração, e se usa privacidade WHOIS. Usa o RDAP quando o TLD o tem (servidor indicado pela IANA) e o WHOIS clássico na porta 43 nos outros (o `.pt` vai ao `whois.dns.pt`). |
+| `rede` | Network footprinting: para cada IP do site e do DNS, o network range (inetnum e CIDR), o nome do bloco, a organização, o país, a RIR (RIPE NCC, ARIN…), o ASN que o anuncia (RDAP de IP via rdap.org e RIPEstat) e o PTR. Assinala IPs de fornecedores externos (CDN, alojamento, nuvem). |
+| `motores` | O que o Shodan já sabe de cada IP (InternetDB, gratuito e sem chave): portas, produtos, CVE e nomes, sem contactar o alvo. Ligações prontas para Netcraft, Censys, Shodan e FOFA. |
+| `competitiva` | Informação competitiva: fundação, fundadores, CEO, sede, país, setor e trabalhadores (Wikidata, pelo site oficial), primeira e última captura do site (Wayback Machine), um quadro "quando / como / quem / onde" e pesquisas prontas (Racius, eInforma, relatórios e contas, notícias, reputação, SimilarWeb, ofertas de emprego). |
 | `active` | `robots.txt`, `sitemap.xml`, `humans.txt`, `security.txt` e a assinatura da página 404. |
 | `ports` | **Análise de IP** (opcional, mais intrusiva — pede confirmação de autorização): varrimento de portas aos IPs do `http`/`dns`, com nmap (ou um scanner interno se não houver nmap). Dois modos: **conservador** (por omissão) só as portas de serviços conhecidos, com intervalos para não disparar alarmes de IDS/IPS; **rajada**, um nmap básico e rápido (top 1000 portas por omissão). Presets de portas (conhecidas, top 100/1000, web, bases de dados, administração remota, correio, todas, UDP comuns) ou uma lista própria; tipo de varrimento (automático/connect/SYN/UDP/ping), deteção de versão e de SO, scripts NSE seguros. Para exercícios de red/blue team: MAC e IP de origem falsificados, decoys e fragmentação de pacotes — só funcionam com o nmap e privilégios de administrador/root, e ficam avisadas e ignoradas sem isso. Mostra o comando nmap exato antes de correr, compara com o varrimento anterior aos mesmos IPs (portas que abriram/fecharam) e guarda um histórico próprio (`data/portscans`). Usa-se dentro de um fluxo (ex.: `infra-portas`) ou à parte, com `footprint ports` ou o botão "Analisar IPs…". |
 
@@ -164,7 +174,9 @@ O script vulners não corre exploits nem manda nada de novo ao alvo: só envia o
 
 O output de cada comando/ferramenta fica guardado em texto, um ficheiro por comando, numa pasta por fase:
 `<pasta escolhida em Definições>/command-output/<fase>/<data-hora>_<ferramenta>_<alvo>.txt`. Fases:
-`ip-discovery` (IPs encontrados e de onde vieram), `dns` (registos, SPF/DMARC, AXFR, subdomínios), `port-scan`
+`ip-discovery` (IPs encontrados e de onde vieram), `dns` (registos, PTR, SPF/DMARC, AXFR, subdomínios), `whois`
+(resposta RDAP ou WHOIS completa), `network` (dono dos IPs, network range, ASN), `osint` (Shodan InternetDB, Wikidata,
+Wayback Machine), `port-scan`
 (output normal do nmap, avisos e XML, ou o scanner interno) e `vuln-lookup` (CVE, exploits e correções).
 Sem pasta escolhida, usa a pasta de dados da aplicação.
 
@@ -225,20 +237,29 @@ interface alternativa no browser só aceita ligações de `127.0.0.1` e rejeita 
 
 ## Limitações conhecidas
 
-- Os módulos `dns` (incluindo AXFR e crt.sh) e a geolocalização de IP não foram validados contra
-  servidores reais: o ambiente onde a ferramenta foi desenvolvida não tinha acesso DNS nem à
-  Internet. A lógica de avaliação de SPF e DMARC tem testes unitários. Para validar o AXFR em
-  laboratório, use uma zona própria num BIND local ou `zonetransfer.me`, que existe para esse fim.
+- Em 2026-12-05 os módulos `dns` (registos, AXFR e PTR), `whois` (RDAP e WHOIS na porta 43, incluindo o
+  `.pt` no `whois.dns.pt`), `rede` (RDAP de IP e RIPEstat), `motores` (Shodan InternetDB) e `competitiva`
+  (Wikidata e Wayback Machine) foram validados em Windows contra a Internet real, com `zonetransfer.me`
+  (AXFR aberto), `nmap.org`, `hackthissite.org`, `certifiedhacker.com`, `ulo.pt` e `sapo.pt`.
+- O crt.sh (subdomínios nos registos de certificados) falha muitas vezes do lado deles (HTTP 502/404 ou
+  timeout); quando falha, a análise continua e o erro fica em `ct_error`.
+- A geolocalização de IP (análise de cabeçalhos de e-mail) não foi validada contra o serviço real.
 - A deteção de tecnologias depende de assinaturas; uma CDN ou um proxy escondem a origem.
-- A Análise de IP (varrimento de portas) não foi testada contra o nmap real (não estava instalado no ambiente
-  de desenvolvimento); o scanner interno (sem nmap) foi validado com testes. SYN, UDP, deteção de SO, MAC/IP
-  falsificados, decoys e fragmentação de pacotes só funcionam com o nmap e privilégios de administrador/root.
+- A Análise de IP (varrimento de portas) foi corrida em Windows com o nmap real (`footprint ports
+  scanme.nmap.org -y`); o scanner interno (sem nmap) foi validado com testes. Os nomes são resolvidos para
+  IPv4 quando existe, e os alvos só IPv6 correm num comando nmap à parte, com `-6`. SYN, UDP, deteção de
+  SO, MAC/IP falsificados, decoys e fragmentação de pacotes só funcionam com o nmap e privilégios de
+  administrador/root.
 - A renderização de JavaScript precisa do Playwright (`pip install playwright` e
   `playwright install chromium`) e não foi testada.
 - O crawler fica no host indicado; não segue para subdomínios.
-- Testado em Linux com Python 3.13; em Windows e macOS deve funcionar mas não foi verificado. Isso inclui
+- Testado em Linux com Python 3.13 e, na linha de comandos e nos testes unitários, em Windows 11 com
+  Python 3.12. Em macOS deve funcionar mas não foi verificado. No Windows ainda não foram verificados
   `dist/install.bat`, os atalhos criados pelo instalador e a escala em ecrãs de alta resolução. O instalador
   gráfico foi testado em Linux (Tk sob Xvfb) até ao fim da instalação.
+- Para validar os certificados TLS com o repositório do sistema operativo (necessário para raízes recentes
+  que o `certifi` ainda não tem, como a "ISRG Root YR" da Let's Encrypt), instale o `truststore`
+  (`pip install "truststore>=0.9"`); sem ele, a aplicação usa os certificados do `certifi`.
 - `app/footprinting.png` é uma imagem de banco de imagens com marca de água; antes de distribuir a
   ferramenta troque-a por uma versão licenciada ou original e regenere os ícones.
 - A aplicação de janela foi testada sem ecrã (modo offscreen do Qt); o ícone da bandeja não pôde

@@ -24,6 +24,8 @@ DEFAULT_REPORT = {
     "email_enabled": False,
     "email_to": "",
     "min_severity": "baixa",
+    "level": "detalhado",      # nível por omissão: "detalhado" (equipa de TI) ou "simplificado" (direção e RH)
+    "ask_level": True,         # na app de janela, perguntar o nível sempre que gera ou descarrega um relatório
 }
 DEFAULT_SETTINGS: dict[str, Any] = {
     "report": DEFAULT_REPORT,

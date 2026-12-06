@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import ssl
 from urllib.parse import urlparse
 
 import httpx
@@ -36,10 +37,22 @@ def registered_domain(host: str) -> str:
     return ".".join(parts[-2:])
 
 
+def tls_verify() -> ssl.SSLContext | bool:
+    """Valida os certificados com o repositório do sistema operativo (truststore), como o browser e o curl.
+    O certifi do Python pode ainda não ter raízes novas (ex.: "ISRG Root YR" da Let's Encrypt) e falhar com
+    CERTIFICATE_VERIFY_FAILED em sites válidos. Sem o truststore instalado, fica a verificação por omissão do httpx."""
+    try:
+        import truststore
+    except ImportError:
+        return True
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
 def make_client(timeout: float = DEFAULT_TIMEOUT, follow_redirects: bool = False) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=timeout,
         follow_redirects=follow_redirects,
+        verify=tls_verify(),
         headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
         limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
     )

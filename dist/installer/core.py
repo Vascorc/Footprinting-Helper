@@ -39,7 +39,8 @@ for d in md.distributions():
         sys.exit("pacote sem RECORD: " + name)
     names.add(name)
 for dist, module in (("httpx", "httpx"), ("beautifulsoup4", "bs4"), ("dnspython", "dns.asyncresolver"),
-                     ("reportlab", "reportlab"), ("fastapi", "fastapi"), ("pyside6-essentials", "PySide6.QtCore")):
+                     ("reportlab", "reportlab"), ("fastapi", "fastapi"), ("pyside6-essentials", "PySide6.QtCore"),
+                     ("truststore", "truststore")):
     if dist in names:
         try:
             importlib.import_module(module)

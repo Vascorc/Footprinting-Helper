@@ -10,6 +10,8 @@ from typing import Any
 
 import httpx
 
+from .net import tls_verify
+
 IP_RX = re.compile(r"\[?((?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]{6,39})\]?")
 TRACKERS = {
     "Mailchimp": r"list-manage\.com|mailchimp\.com|mcusercontent", "SendGrid": r"sendgrid\.net|ct\.sendgrid",
@@ -40,7 +42,7 @@ def _auth(results: str, mech: str) -> str | None:
 async def geolocate(ip: str) -> dict[str, Any]:
     """Geolocalizacao via ipwho.is. E o único pedido externo deste módulo e pode ser desligado."""
     try:
-        async with httpx.AsyncClient(timeout=10) as c:
+        async with httpx.AsyncClient(timeout=10, verify=tls_verify()) as c:
             d = (await c.get(f"https://ipwho.is/{ip}")).json()
         if not d.get("success", True):
             return {"error": d.get("message", "sem dados")}

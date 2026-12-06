@@ -30,6 +30,7 @@ from typing import Any, Callable
 import httpx
 
 from ..config import DATA_DIR, USER_AGENT
+from .net import tls_verify
 
 EPSS_URL = "https://api.first.org/data/v1/epss"
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
@@ -337,7 +338,8 @@ async def analyze(scan: dict[str, Any], progress: Callable[[str], None] | None =
     warnings: list[str] = []
     sources: dict[str, str] = {"vulners": f"{len(cves)} CVE em {len({a for c in cves.values() for a in c['affected']})} serviço(s)"}
     own_client = client is None
-    client = client or httpx.AsyncClient(timeout=30, headers={"User-Agent": USER_AGENT}, follow_redirects=True)
+    client = client or httpx.AsyncClient(timeout=30, headers={"User-Agent": USER_AGENT}, follow_redirects=True,
+                                         verify=tls_verify())
     try:
         ids = sorted(cves)
         if ids:

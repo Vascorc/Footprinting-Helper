@@ -45,7 +45,8 @@ class LabScan(unittest.TestCase):
 
     def test_all_modules_ran_without_errors(self):
         self.assertEqual(self.t["errors"], {})
-        self.assertEqual(set(self.t["modules_run"]), {"http", "tech", "source", "urls", "crawler", "dns", "active"})
+        self.assertEqual(set(self.t["modules_run"]), {"http", "tech", "source", "urls", "crawler", "dns", "active",
+                                                         "whois", "rede", "motores", "competitiva"})
 
     def test_leaking_headers(self):
         leaks = {h["name"].lower(): h["value"] for h in self.t["http"]["leaking_headers"]}

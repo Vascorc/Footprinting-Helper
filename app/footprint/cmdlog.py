@@ -4,7 +4,8 @@ Estrutura (a pasta-base escolhe-se nas Definições; por omissão é a pasta de 
 
     <pasta-base>/command-output/<fase>/<data-hora>_<ferramenta>_<alvo>.txt
 
-Fases: ip-discovery (IPs encontrados e de onde vieram), dns (registos e transferência de zona),
+Fases: ip-discovery (IPs encontrados e de onde vieram), dns (registos e transferência de zona), whois,
+network (dono dos IPs e network range), osint (Shodan, Wikidata, Wayback),
 port-scan (nmap ou o scanner interno) e vuln-lookup (CVE do vulners + EPSS/KEV/NVD/cvedetails).
 Uma falha a escrever nunca interrompe a análise: só fica registada no resultado.
 """
@@ -24,6 +25,9 @@ FOLDER = "command-output"
 PHASES = {
     "ip-discovery": "IPs identificados (site e DNS) e de onde vieram",
     "dns": "Consultas DNS: registos, SPF/DMARC e transferência de zona",
+    "whois": "WHOIS do domínio (RDAP ou whois na porta 43)",
+    "network": "Dono dos IPs, network range e ASN (RDAP de IP, RIPEstat) e DNS inverso",
+    "osint": "Fontes públicas: Shodan InternetDB, Wikidata e Wayback Machine",
     "port-scan": "Varrimento de portas (nmap ou scanner interno)",
     "vuln-lookup": "CVE, exploits e correções (vulners, EPSS, CISA KEV, NVD, cvedetails)",
 }

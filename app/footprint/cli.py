@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from . import __version__, storage
-from .config import MODULES, PortScanOptions, REPORT_SECTIONS
+from .config import MODULES, PortScanOptions, REPORT_LEVELS, REPORT_SECTIONS, report_level
 
 COMMANDS = {"gui", "web", "daemon", "schedule", "history", "report", "flows", "email", "lab", "ports"}
 COLORS = {"alta": "\033[91m", "media": "\033[93m", "baixa": "\033[92m", "dim": "\033[2m", "bold": "\033[1m", "end": "\033[0m"}
@@ -38,7 +38,7 @@ outros comandos:
   footprint daemon                              só o agendador, sem interface
   footprint web [--port 8765]                   interface no browser (máquinas sem ambiente gráfico)
   footprint schedule add|list|remove|run        gerir rotinas
-  footprint history | report ID | flows         análises guardadas, relatórios e fluxos
+  footprint history | report ID [--nivel N] | flows   análises guardadas, relatórios e fluxos
   footprint email mensagem.eml                  analisar cabeçalhos de um e-mail
   footprint ports IP [IP...]                    análise de IP: varrimento de portas (ver 'footprint ports -h')
   footprint lab                                 site de laboratório para testar
@@ -57,8 +57,11 @@ outros comandos:
     o.add_argument("-oH", dest="out_html", metavar="FICH", help="relatório em HTML")
     o.add_argument("-oM", dest="out_md", metavar="FICH", help="relatório em Markdown")
     o.add_argument("-oJ", dest="out_json", metavar="FICH", help="resultado em JSON")
-    o.add_argument("-oA", dest="out_all", metavar="BASE", help="todos os formatos: BASE.pdf, .html, .md e .json")
+    o.add_argument("-oA", dest="out_all", metavar="BASE", help="todos os formatos: BASE.pdf, .html, .md e .json (no detalhado, dois de cada: _falhas e _configuracoes-corretas)")
     o.add_argument("--sections", help="secções do relatório, separadas por vírgulas: " + ",".join(REPORT_SECTIONS))
+    o.add_argument("--nivel", choices=list(REPORT_LEVELS), default=None,
+                   help="tipo de relatório: detalhado (equipa de TI) ou simplificado (direção e RH); "
+                        "por omissão o das definições")
     o.add_argument("--email", metavar="ENDERECO", help="envia o relatório por e-mail no fim (SMTP das definições)")
     o.add_argument("--no-save", action="store_true", help="não guarda a análise no histórico")
     o.add_argument("-q", "--quiet", action="store_true", help="só mostra o resumo final")
@@ -100,6 +103,8 @@ def cmd_scan(argv: list[str]) -> int:
         bad = [s for s in options["sections"] if s not in REPORT_SECTIONS]
         if bad:
             parser.error(f"secções desconhecidas: {', '.join(bad)}. Disponíveis: {', '.join(REPORT_SECTIONS)}")
+    options["level"] = report_level(a.nivel or options.get("level"))
+    level = options["level"]
 
     config = config_for(targets, a.flow, modules=modules, crawl_depth=a.depth, crawl_max_pages=a.max_pages,
                         render_js=a.render_js, timeout=a.timeout)
@@ -142,26 +147,35 @@ def cmd_scan(argv: list[str]) -> int:
     outputs: dict[str, Path] = {}
     if a.out_all:
         base = Path(a.out_all)
-        outputs = {fmt: base.with_name(base.name + "." + fmt) for fmt in ("pdf", "html", "md", "json")}
+        outputs = {fmt: base.with_name(f"{base.name}_{level}.{fmt}") for fmt in ("pdf", "html", "md", "json")}
     for fmt, value in (("pdf", a.out_pdf), ("html", a.out_html), ("md", a.out_md), ("json", a.out_json)):
         if value:
             outputs[fmt] = Path(value)
     if a.email and not outputs:
-        outputs["pdf"] = storage.REPORTS_DIR / f"{result['scan_id']}.pdf"
-    written = []
+        outputs["pdf"] = storage.REPORTS_DIR / f"{result.get('scan_id', 'relatorio')}_{level}.pdf"
+    # O detalhado gera dois relatórios: possíveis falhas e configurações corretas (o JSON sai uma vez).
+    jobs: list[tuple[str, Path, dict]] = []
     for fmt, path in outputs.items():
+        if level == "detalhado" and fmt != "json":
+            jobs.append((fmt, path.with_name(f"{path.stem}_falhas{path.suffix}"), {**options, "part": "falhas"}))
+            jobs.append((fmt, path.with_name(f"{path.stem}_configuracoes-corretas{path.suffix}"),
+                         {**options, "part": "configuracoes"}))
+        else:
+            jobs.append((fmt, path, options))
+    written = []
+    for fmt, path, opts in jobs:
         path.parent.mkdir(parents=True, exist_ok=True)
         if fmt == "pdf":
-            builder.render_pdf(result, options, path, org)
+            builder.render_pdf(result, opts, path, org)
         elif fmt == "html":
-            path.write_text(builder.render_html(result, options, org), encoding="utf-8")
+            path.write_text(builder.render_html(result, opts, org), encoding="utf-8")
         elif fmt == "md":
-            path.write_text(builder.render_markdown(result, options, org), encoding="utf-8")
+            path.write_text(builder.render_markdown(result, opts, org), encoding="utf-8")
         else:
-            path.write_text(builder.render_json(result, options), encoding="utf-8")
+            path.write_text(builder.render_json(result, opts), encoding="utf-8")
         written.append(str(path))
     if written:
-        print("\nRelatorios: " + ", ".join(written))
+        print(f"\nRelatórios ({level}): " + ", ".join(written))
     if a.email:
         try:
             sent = send_report(settings["smtp"], a.email, result, written)
@@ -297,6 +311,8 @@ def cmd_report(argv: list[str]) -> int:
     p.add_argument("id")
     p.add_argument("--formats", default="pdf", help="pdf,html,md,json")
     p.add_argument("--sections", help=",".join(REPORT_SECTIONS))
+    p.add_argument("--nivel", choices=list(REPORT_LEVELS), default=None,
+                   help="detalhado (equipa de TI) ou simplificado (direção e RH); por omissão o das definições")
     p.add_argument("-o", "--out-dir", default=".")
     a = p.parse_args(argv)
     result = storage.load_result(a.id)
@@ -305,6 +321,7 @@ def cmd_report(argv: list[str]) -> int:
         return 1
     settings = storage.load_settings()
     options = {**settings["report"], "formats": a.formats.split(",")}
+    options["level"] = report_level(a.nivel or options.get("level"))
     if a.sections:
         options["sections"] = a.sections.split(",")
     for fmt, path in generate_reports(result, options, settings.get("organization", ""), Path(a.out_dir)).items():

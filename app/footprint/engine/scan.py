@@ -9,12 +9,17 @@ from typing import Any, Callable
 from .. import __version__, cmdlog
 from ..config import ScanConfig
 from .active_checks import active_checks, fetch_error_pages
+from .competitive import analyze_competitive
 from .crawler import crawl
-from .dns_analysis import analyze_dns
+from .dns_analysis import analyze_dns, reverse_lookup
 from .http_analysis import analyze_http
-from .net import host_of, make_client, normalize_target
+from .net import host_of, make_client, normalize_target, registered_domain
+from .network_info import analyze_network
+from .search_engines import analyze_search_engines
+from .whois_lookup import is_ip, lookup_domain
 from .http_analysis import HEADER_RISK
 from .port_scan import PortScanError, mode_label, risky_findings, scan_ips
+from .provenance import enrich_finding, ip_origins
 
 _SESSION_COOKIE = ("sess", "sid", "auth", "token", "jwt", "login", "remember", "csrf", "xsrf")
 from .source_analysis import analyze_source
@@ -28,16 +33,27 @@ SEVERITY_WEIGHT = {"alta": 15, "media": 6, "baixa": 2}
 
 def _strip_private(obj: Any) -> Any:
     if isinstance(obj, dict):
-        return {k: _strip_private(v) for k, v in obj.items() if not k.startswith("_")}
+        # As chaves nem sempre são texto (ex.: contagens por prioridade de CVE {1: 0, 2: 3}).
+        return {k: _strip_private(v) for k, v in obj.items() if not (isinstance(k, str) and k.startswith("_"))}
     if isinstance(obj, list):
         return [_strip_private(v) for v in obj]
     return obj
 
 
-def summarize(result: dict[str, Any]) -> dict[str, Any]:
-    """Junta os achados de todos os módulos numa lista única, com gravidade e recomendação."""
-    findings: list[dict[str, str]] = []
-    add = lambda sev, area, text, fix="": findings.append({"severity": sev, "area": area, "text": text, "fix": fix})
+def summarize(result: dict[str, Any], extra_ips: list[str] | tuple[str, ...] = ()) -> dict[str, Any]:
+    """Junta os achados de todos os módulos numa lista única, com gravidade e recomendação.
+
+    Cada achado leva também o tipo ("kind") e o contexto (IP, porta, cabeçalho, CVE...), e no fim é completado com a
+    explicação, a ferramenta, o comando usado e a origem dos dados (engine/provenance.py), para o relatório detalhado.
+    """
+    findings: list[dict[str, Any]] = []
+
+    def add(sev: str, area: str, text: str, fix: str = "", kind: str | None = None, **ctx: Any) -> None:
+        f = {"severity": sev, "area": area, "text": text, "fix": fix}
+        if kind:
+            f["kind"] = kind
+        f.update({k: v for k, v in ctx.items() if v is not None})
+        findings.append(f)
 
     http = result.get("http") or {}
     src = result.get("source") or {}
@@ -47,7 +63,7 @@ def summarize(result: dict[str, Any]) -> dict[str, Any]:
     sensitive = has_login or bool(session_cookies)
     if http and not http.get("error"):
         if not http.get("is_https"):
-            add("alta", "HTTP", "O site não usa HTTPS.", "Ativar HTTPS e redirecionar todo o tráfego HTTP.")
+            add("alta", "HTTP", "O site não usa HTTPS.", "Ativar HTTPS e redirecionar todo o tráfego HTTP.", "https")
         for h in http.get("leaking_headers", []):
             if h["name"].lower() in ("server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version",
                                      "x-generator", "x-backend-server", "x-debug-token", "x-debug-token-link"):
@@ -55,7 +71,7 @@ def summarize(result: dict[str, Any]) -> dict[str, Any]:
                 # nos achados de vulnerabilidades dessa versão.
                 add("baixa", "HTTP", f"O cabeçalho {h['name']} revela: {h['value'][:80]} (ajuda um atacante a saber "
                     "que software e versão procurar).",
-                    "Remover ou tornar genérico este cabeçalho na configuração do servidor.")
+                    "Remover ou tornar genérico este cabeçalho na configuração do servidor.", "header_leak", header=h["name"])
         for s in http.get("security_headers", []):
             if s["status"] not in ("em falta", "fraco"):
                 continue
@@ -68,85 +84,103 @@ def summarize(result: dict[str, Any]) -> dict[str, Any]:
             add(sev, "Cabeçalhos de segurança",
                 f"{s['header']}: {s['status']}." + (f" O que está em causa: {why}." if why else "")
                 + (" (Gravidade subida: o site tem login/cookies de sessão.)" if sev != s["severity"] and s["status"] == "em falta" else ""),
-                s["note"])
+                s["note"], "sec_header", header=s["header"], status=s["status"])
 
     tech = result.get("tech") or {}
     for t in tech.get("versions_exposed", []):
         if t["category"] in ("Servidor web", "Linguagem", "CMS", "Framework", "Sistema operativo", "Componente", "Plugin"):
             add("baixa", "Tecnologias", f"Versão exposta: {t['name']} {t['version']} ({t['category']}).",
-                "Esconder a versão e manter o componente atualizado (o risco real depende de haver CVE nessa versão).")
+                "Esconder a versão e manter o componente atualizado (o risco real depende de haver CVE nessa versão).",
+                "tech_version", name=t["name"], version=t["version"])
 
     for c in src.get("comments", []):
         for a in c["alerts"]:
             if a["type"] != "Nota de desenvolvimento":
                 add(a["severity"], "Código-fonte", f"Comentário HTML com {a['type'].lower()}: {c['text'][:90]}",
-                    "Remover comentários do HTML em produção.")
+                    "Remover comentários do HTML em produção.", "html_comment")
     for f in src.get("forms", []):
         for issue in f["issues"]:
             if "palavra-passe" in issue:
-                add("alta", "Código-fonte", f"Formulário {f['action']}: {issue}.", "Enviar credenciais só por POST sobre HTTPS.")
+                add("alta", "Código-fonte", f"Formulário {f['action']}: {issue}.", "Enviar credenciais só por POST sobre HTTPS.", "form_password",
+                    action=f["action"])
     for c in src.get("cookies", []):
         if c["issues"]:
             is_session = c in session_cookies and any(i in c["issues"] for i in ("sem Secure", "sem HttpOnly"))
             add("media" if is_session else "baixa", "Cookies",
                 f"Cookie {c['name']}: {', '.join(c['issues'])}." + (" Parece um cookie de sessão: sem Secure pode ser "
                 "intercetado e sem HttpOnly pode ser lido por um script injetado." if is_session else ""),
-                "Definir Secure, HttpOnly e SameSite.")
+                "Definir Secure, HttpOnly e SameSite.", "cookie", cookie=c["name"])
     if src.get("scripts", {}).get("third_party_without_sri"):
         add("baixa", "Código-fonte", f"{src['scripts']['third_party_without_sri']} scripts de terceiros sem SRI.",
-            "Adicionar o atributo integrity aos scripts externos.")
+            "Adicionar o atributo integrity aos scripts externos.", "sri")
     if src.get("scripts", {}).get("source_maps"):
-        add("media", "Código-fonte", "Source maps publicados: expõe o código-fonte original.", "Não publicar ficheiros .map.")
+        add("media", "Código-fonte", "Source maps publicados: expõe o código-fonte original.", "Não publicar ficheiros .map.", "source_maps")
 
     crawler = result.get("crawler") or {}
     emails = {e["email"] for e in src.get("emails", [])} | {e["email"] for e in crawler.get("emails", [])}
     if emails:
         add("media" if len(emails) > 5 else "baixa", "Dados pessoais",
             f"{len(emails)} endereços de e-mail expostos (alvos de phishing).",
-            "Usar formulários de contacto ou endereços genéricos.")
+            "Usar formulários de contacto ou endereços genéricos.", "emails", count=len(emails))
     if crawler.get("document_authors") or crawler.get("users_in_paths"):
         n = len(crawler.get("document_authors", [])) + len(crawler.get("users_in_paths", []))
         add("media", "Metadados", f"Os documentos publicados revelam {n} nomes de autores ou utilizadores.",
-            "Limpar os metadados dos documentos antes de os publicar.")
+            "Limpar os metadados dos documentos antes de os publicar.", "doc_authors", count=n)
     if crawler.get("document_software"):
         add("baixa", "Metadados", "Os documentos revelam o software interno: " +
-            ", ".join(crawler["document_software"][:4]) + ".", "Limpar os metadados antes de publicar.")
+            ", ".join(crawler["document_software"][:4]) + ".", "Limpar os metadados antes de publicar.", "doc_software")
 
     urls = result.get("urls") or {}
     if urls.get("sensitive_files"):
         add("alta", "Ficheiros", f"{len(urls['sensitive_files'])} ficheiros sensíveis ligados no site (backups, configuração, source maps).",
-            "Retirar estes ficheiros do servidor web.")
+            "Retirar estes ficheiros do servidor web.", "sensitive_files", count=len(urls["sensitive_files"]))
     if urls.get("interesting_parameters"):
         add("baixa", "URLs", "Parâmetros a rever: " + ", ".join(urls["interesting_parameters"][:10]) + ".",
-            "Validar estes parâmetros no servidor.")
+            "Validar estes parâmetros no servidor.", "url_params")
 
     dns_r = result.get("dns") or {}
     for f in dns_r.get("findings", []):
-        add(f["severity"], "DNS", f["text"])
+        add(f["severity"], "DNS", f["text"], "", f.get("kind"))
     for key, label in (("spf", "SPF"), ("dmarc", "DMARC")):
         ev = dns_r.get(key)
         if ev and ev["status"] in ("em falta", "fraco", "invalido"):
             # Sem SPF/DMARC é mais fácil enviar e-mails falsos em nome do domínio (phishing): risco médio.
             add("media" if ev["status"] in ("em falta", "invalido") else "baixa", "E-mail",
                 f"{label} {ev['status']}. {ev['note']} (Facilita enviar e-mails falsos em nome do domínio.)",
-                f"Publicar um registo {label} restritivo.")
+                f"Publicar um registo {label} restritivo.", key, status=ev["status"])
     if len(dns_r.get("ct_subdomains", [])) > 0:
         add("baixa", "DNS", f"{len(dns_r['ct_subdomains'])} subdomínios visiveis nos registos públicos de certificados.",
-            "Rever se todos devem estar públicos; considerar certificados wildcard para nomes internos.")
+            "Rever se todos devem estar públicos; considerar certificados wildcard para nomes internos.", "ct_subdomains",
+            count=len(dns_r["ct_subdomains"]))
 
     for f in (result.get("active") or {}).get("findings", []):
-        add(f["severity"], "Verificação ativa", f["text"])
+        add(f["severity"], "Verificação ativa", f["text"], "", f.get("kind"))
+    for f in (result.get("whois") or {}).get("findings", []):
+        add(f["severity"], "WHOIS", f["text"],
+            "Usar o serviço de privacidade WHOIS do registrar e contactos genéricos (ex.: dominios@)."
+            if "contacto" in f["text"] else "Renovar o domínio e ativar a renovação automática.", f.get("kind"))
+    for f in (result.get("rede") or {}).get("findings", []):
+        add(f["severity"], "Rede", f["text"], "Incluir o fornecedor no inventário de ativos e no plano de resposta a incidentes.", f.get("kind"))
+    for f in (result.get("motores") or {}).get("findings", []):
+        add(f["severity"], "Motores de pesquisa", f["text"],
+            "Fechar ao exterior os serviços que não precisam de estar públicos e atualizar as versões com CVE.",
+            f.get("kind"), ip=f.get("ip"))
 
     ports = result.get("ports") or {}
+    open_ports = {(h["ip"], p["port"], p["protocol"]): p for h in ports.get("hosts", []) for p in h.get("ports", [])}
     for pf in risky_findings(ports):
+        p = open_ports.get((pf["ip"], pf["port"], pf["protocol"]), {})
         add(pf["severity"], "Portas", pf["text"],
-            "Restringir o acesso a esta porta (firewall/VPN/segmentação de rede) ou desativar o serviço se não for necessário.")
+            "Restringir o acesso a esta porta (firewall/VPN/segmentação de rede) ou desativar o serviço se não for necessário.",
+            "port", ip=pf["ip"], port=pf["port"], protocol=pf["protocol"], service=p.get("service"),
+            product=p.get("product"), version=p.get("version"))
     for note in ports.get("diff", []):
         add("media" if "ficou aberta" in note else "baixa", "Portas", note,
-            "Confirmar se esta alteração foi intencional; se não, corrigir e voltar a analisar.")
+            "Confirmar se esta alteração foi intencional; se não, corrigir e voltar a analisar.", "port_diff",
+            ip=note.split(":", 1)[0])
     for w in ports.get("warnings", []):
         if "intermediário" in w or "CDN" in w.upper():
-            add("baixa", "Portas", w)
+            add("baixa", "Portas", w, "", "port_cdn")
 
     # CVE dos serviços (vulners + EPSS/KEV/NVD): os mais fáceis/prováveis de explorar primeiro.
     vulns = (ports.get("vulns") or {}).get("vulns", [])
@@ -165,23 +199,64 @@ def summarize(result: dict[str, Any]) -> dict[str, Any]:
         findings.append({"severity": v["severity"], "area": "Vulnerabilidades", "rank": rank,
                          "text": f"{v['priority_label']}: {v['cve']} em {', '.join(v['affected'][:2])} "
                                  f"({'; '.join(extra)}). {v['links']['nvd']}",
-                         "fix": v["mitigation"]})
+                         "fix": v["mitigation"], "kind": "cve", "cve": v["cve"], "affected": v["affected"][:3],
+                         "priority": v.get("priority")})
     rest = [v for v in vulns if v not in shown]
     if rest:
         add("baixa", "Vulnerabilidades", f"Mais {len(rest)} CVE candidatos de prioridade menor (ver relatório).",
-            "Planear a atualização destes componentes no ciclo normal de patches.")
+            "Planear a atualização destes componentes no ciclo normal de patches.", "cve_rest", count=len(rest))
     for svc in (ports.get("vulns") or {}).get("exploit_services", []):
         add("alta", "Vulnerabilidades",
             f"{svc['ip']}:{svc['port']} {svc['product'] or svc['service'] or ''}: {svc['exploits_total']} exploits "
             f"públicos conhecidos para esta versão (ex.: {svc['exploits'][0]['url']}).",
-            "Atualizar este serviço com prioridade e restringir o acesso até lá; ver ligações no relatório.")
+            "Atualizar este serviço com prioridade e restringir o acesso até lá; ver ligações no relatório.",
+            "exploit_service", ip=svc["ip"], port=svc["port"], count=svc["exploits_total"])
 
     order = {"alta": 0, "media": 1, "baixa": 2}
     findings.sort(key=lambda f: (order[f["severity"]], f.get("rank", 99)))
+    origins = ip_origins(result, extra_ips)
+    for f in findings:
+        enrich_finding(f, result, extra_ips, origins)
     counts = {s: sum(1 for f in findings if f["severity"] == s) for s in order}
     score = min(100, sum(SEVERITY_WEIGHT[f["severity"]] for f in findings))
     level = "alta" if score >= 60 else "media" if score >= 25 else "baixa"
     return {"exposure_score": score, "exposure_level": level, "counts": counts, "findings": findings}
+
+
+def _log_recon(result: dict[str, Any]) -> None:
+    """Guarda o output do WHOIS, da rede e dos motores de pesquisa em command-output (evidência para o relatório)."""
+    host = result["host"]
+    w = result.get("whois") or {}
+    if w and not w.get("skipped"):
+        cmdlog.write("whois", (w.get("source") or "whois").split()[0].lower(), w.get("domain", host),
+                     f"{w.get('source')} {w.get('server')}" if w.get("server") else None,
+                     w.get("raw") or w.get("error") or "",
+                     {"Campos interpretados": cmdlog.as_text({k: w.get(k) for k in ("registrar", "created", "updated", "expires",
+                                                                                   "status", "nameservers", "registrant",
+                                                                                   "admin", "tech", "privacy")})},
+                     description=f"WHOIS do domínio {w.get('domain')}: titular, contactos, registrar, servidores de nomes e "
+                                 "datas de criação/expiração. Usa o RDAP quando o TLD o tem e o WHOIS clássico (porta 43) "
+                                 "nos outros casos (ex.: .pt no whois.dns.pt).")
+    n = result.get("rede") or {}
+    if n.get("ips"):
+        cmdlog.write("network", "rdap_ripestat", host, "rdap.org/ip/<ip> + stat.ripe.net prefix-overview",
+                     cmdlog.as_text(n.get("ips")), {"Network ranges": "\n".join(n.get("ranges", [])),
+                                                    "ASN": cmdlog.as_text(n.get("asns"))},
+                     description=f"Network footprinting de {host}: para cada IP, o dono do bloco (inetnum/netname), o "
+                                 "intervalo de endereços, o país, a RIR, o ASN que o anuncia e o nome do DNS inverso (PTR).")
+    m = result.get("motores") or {}
+    if m.get("internetdb"):
+        cmdlog.write("osint", "shodan_internetdb", host, "https://internetdb.shodan.io/<ip>",
+                     cmdlog.as_text(m.get("internetdb")), {"Ligações": "\n".join(f"{k}: {v}" for k, v in m.get("links", {}).items())},
+                     description=f"Motores de pesquisa para {host}: o que o Shodan (InternetDB, sem chave) já sabe de cada IP "
+                                 "(portas, serviços, CVE), sem a ferramenta contactar o alvo.")
+    c = result.get("competitiva") or {}
+    if c and not c.get("skipped"):
+        cmdlog.write("osint", "wikidata_wayback", host, "query.wikidata.org (P856 = site oficial) + web.archive.org/cdx",
+                     cmdlog.as_text({"wikidata": c.get("wikidata"), "wayback": c.get("wayback")}),
+                     {"Quando / como / quem / onde": cmdlog.as_text(c.get("table"))},
+                     description=f"Informação competitiva de {host}: dados da organização na Wikidata e histórico do site "
+                                 "na Wayback Machine.")
 
 
 def _collect_target_ips(http_data: dict[str, Any] | None, dns_data: dict[str, Any] | None,
@@ -261,7 +336,38 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
                                                   config.render_js, timeout=config.timeout, progress=say)))
         if "dns" in mods:
             tasks.append(run("dns", analyze_dns(result["host"], client)))
+        domain = result["host"] if is_ip(result["host"]) else registered_domain(result["host"])
+        if "whois" in mods or "competitiva" in mods:
+            tasks.append(run("whois", lookup_domain(domain, client)))
         await asyncio.gather(*tasks)
+
+        # Informação competitiva: usa o titular do WHOIS quando a Wikidata não conhece a organização.
+        if "competitiva" in mods:
+            if is_ip(domain) or "." not in domain:
+                result["competitiva"] = {"skipped": "O alvo é um endereço IP ou um nome local: sem informação "
+                                                    "competitiva a procurar."}
+                result["modules_run"].append("competitiva")
+            else:
+                await run("competitiva", analyze_competitive(domain, client, result.get("whois")))
+        if "whois" not in mods:                 # só foi pedido para a informação competitiva
+            result.pop("whois", None)
+            if "whois" in result["modules_run"]:
+                result["modules_run"].remove("whois")
+
+        # Rede (dono do IP, ASN, network range) e motores de pesquisa (Shodan): sobre os IPs do site e do DNS.
+        if "rede" in mods or "motores" in mods:
+            ips, _notes = _collect_target_ips(http, result.get("dns"), None, config.port_scan)
+            ptr = dict((result.get("dns") or {}).get("ptr") or {})
+            missing = [ip for ip in ips if ip not in ptr]
+            if missing:
+                try:
+                    ptr.update(await reverse_lookup(missing))
+                except Exception:   # o PTR é um extra: sem ele a análise de rede continua
+                    pass
+            if "rede" in mods:
+                await run("rede", analyze_network(ips, client, ptr))
+            if "motores" in mods:
+                await run("motores", analyze_search_engines(result["host"], domain, ips, client))
 
         # As páginas de erro (URL aleatório, .php, .aspx, .jsp) completam a deteção de tecnologias.
         if result.get("tech") and response is not None:
@@ -315,6 +421,7 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
                          description=f"Consultas DNS ao domínio {result['host']}: pediu os registos A, AAAA, MX, NS, TXT, SOA, "
                                      "CAA e CNAME, avaliou o SPF e o DMARC, testou a transferência de zona (AXFR) em cada "
                                      "servidor de nomes e procurou subdomínios nos certificados públicos (crt.sh).")
+        _log_recon(result)
         if "ports" in mods and config.port_scan.enabled:
             ips, ip_notes = _collect_target_ips(http, result.get("dns"), result.get("tech"), config.port_scan)
             cmdlog.write("ip-discovery", "footprint", result["host"], None,
@@ -343,7 +450,7 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
                     result["errors"]["ports"] = f"{type(exc).__name__}: {exc}"
 
     result = _strip_private(result)
-    result["summary"] = summarize(result)
+    result["summary"] = summarize(result, config.port_scan.extra_ips)
     result["duration_seconds"] = round(time.time() - started, 1)
     result["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return result

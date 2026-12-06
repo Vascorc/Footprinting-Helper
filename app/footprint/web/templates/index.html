@@ -129,6 +129,8 @@ ol.steps-list{margin:6px 0 10px 20px;padding:0;font-size:14px}ol.steps-list li{m
     <div class="row"><div><label for="rp-sev">Gravidade mínima dos achados</label><select id="rp-sev">
       <option value="baixa">Todos (alta, média e baixa)</option><option value="media">Média e alta</option><option value="alta">Só alta</option></select></div>
     <div><label>Formatos gerados no fim de cada análise</label><div class="days" id="rp-formats"></div></div></div>
+    <div class="row"><div><label for="rp-level">Tipo de relatório por omissão</label><select id="rp-level"></select>
+      <p class="hint" id="rp-level-hint"></p></div></div>
   </div>
   <div class="card">
     <h2>Envio por e-mail</h2>
@@ -554,13 +556,17 @@ function renderReport() {
   $("rp-formats").innerHTML = [["pdf","PDF"],["html","HTML"],["md","Markdown"],["json","JSON"]].map(([k, l]) =>
     `<label><input type="checkbox" value="${k}" ${r.formats.includes(k) ? "checked" : ""}>${l}</label>`).join("");
   $("rp-sev").value = r.min_severity; $("rp-mail").checked = r.email_enabled; $("rp-to").value = r.email_to;
+  $("rp-level").innerHTML = Object.entries(META.report_levels).map(([k, v]) =>
+    `<option value="${esc(k)}" ${(r.level || "detalhado") === k ? "selected" : ""}>${esc(v.label)}: ${esc(v.audience)}</option>`).join("");
+  const lvHint = () => { $("rp-level-hint").textContent = META.report_levels[$("rp-level").value].description; };
+  $("rp-level").onchange = lvHint; lvHint();
   $("rp-smtp-hint").textContent = META.settings.smtp.host ? "A enviar através de " + META.settings.smtp.host + "." : "Ainda falta configurar o servidor de e-mail no separador Definições.";
 }
 $("rp-save").onclick = async () => {
   try {
     await api("/api/settings", "PUT", {report: {sections: [...document.querySelectorAll("#rp-sections input:checked")].map(i => i.value),
       formats: [...document.querySelectorAll("#rp-formats input:checked")].map(i => i.value), min_severity: $("rp-sev").value,
-      email_enabled: $("rp-mail").checked, email_to: $("rp-to").value}});
+      email_enabled: $("rp-mail").checked, email_to: $("rp-to").value, level: $("rp-level").value}});
     await loadMeta(); say("rp-msg", "Guardado.", true);
   } catch (e) { say("rp-msg", e.message); }
 };
@@ -579,9 +585,17 @@ async function loadResults() {
 async function openResult(id) {
   const r = await api("/api/results/" + encodeURIComponent(id));
   const base = "/api/results/" + encodeURIComponent(id) + "/report.";
+  const lvl = META.settings.report.level || "detalhado";
+  // "detalhado" = possíveis falhas; "detalhado:configuracoes" = configurações corretas (o 2.º relatório do detalhado).
+  const q = (fmt, dl) => { const [nv, pt] = ($("res-level") ? $("res-level").value : lvl).split(":");
+    return `${base}${fmt}?nivel=${encodeURIComponent(nv)}${pt ? "&parte=" + encodeURIComponent(pt) : ""}${dl ? "&download=1" : ""}`; };
+  const levelOpts = [["detalhado", "Detalhado: possíveis falhas"], ["detalhado:configuracoes", "Detalhado: configurações corretas"],
+    ...Object.entries(META.report_levels).filter(([k]) => k !== "detalhado").map(([k, v]) => [k, `${v.label}: ${v.audience}`])];
   let h = `<div class="card"><div class="acts" style="margin:0 0 12px"><button class="s" id="back">← Voltar à lista</button>
-    <a href="${base}pdf?download=1"><button class="s">PDF</button></a><a href="${base}html" target="_blank" rel="noopener"><button class="s">HTML em separador grande</button></a>
-    <a href="${base}md?download=1"><button class="s">Markdown</button></a><a href="${base}json?download=1"><button class="s">JSON</button></a>
+    <label for="res-level" style="margin:0 4px 0 8px">Relatório:</label><select id="res-level" style="width:auto">${levelOpts.map(([k, label]) =>
+      `<option value="${esc(k)}" ${lvl === k ? "selected" : ""}>${esc(label)}</option>`).join("")}</select>
+    <a data-fmt="pdf" data-dl="1" href="${base}pdf?download=1"><button class="s">PDF</button></a><a data-fmt="html" href="${base}html" target="_blank" rel="noopener"><button class="s">HTML em separador grande</button></a>
+    <a data-fmt="md" data-dl="1" href="${base}md?download=1"><button class="s">Markdown</button></a><a data-fmt="json" data-dl="1" href="${base}json?download=1"><button class="s">JSON</button></a>
     <button class="s" id="mail-now">Enviar por e-mail</button><button class="s" id="ips-now">Analisar IPs</button><span class="msg" id="res-msg"></span></div>
     <h2>Análise ${esc(r.scan_id)}</h2><p class="hint">${esc((r.started_at || "").replace("T", " "))} · fluxo ${esc(r.config?.preset)}${r.email ? (r.email.sent ? " · relatório enviado para " + esc(r.email.to.join(", ")) : " · envio falhou: " + esc(r.email.error)) : ""}</p></div>`;
   for (const t of r.targets) {
@@ -595,10 +609,15 @@ async function openResult(id) {
         `<span class="pill">${esc(hh.ip)}:${pp.port}/${esc(pp.protocol)} ${esc(pp.service || "")}</span>`)).join("") + "</p>" : ""}
       ${t.ports ? vulnsHtml(t.ports.vulns) : ""}
       ${s.findings.length ? '<div class="tw"><table><tr><th>Gravidade</th><th>Área</th><th>O que foi encontrado</th><th>Como corrigir</th></tr>' +
-        s.findings.map(f => `<tr><td class="sev ${esc(f.severity)}">${SEV[f.severity]}</td><td>${esc(f.area)}</td><td>${esc(f.text)}</td><td>${esc(f.fix)}</td></tr>`).join("") + "</table></div>" : '<div class="empty">Sem achados.</div>'}</div>`;
+        s.findings.map(f => `<tr><td class="sev ${esc(f.severity)}">${SEV[f.severity]}</td><td>${esc(f.area)}</td><td>${esc(f.found || String(f.text || "").split(/\s*O que está em causa:/)[0])}</td><td>${esc(f.fix)}</td></tr>`).join("") + "</table></div>" : '<div class="empty">Sem achados.</div>'}</div>`;
   }
-  h += `<div class="card"><h2>Relatório completo</h2><p class="hint">Com as secções escolhidas no separador Relatório.</p><iframe sandbox src="${base}html" title="Relatório"></iframe></div>`;
+  h += `<div class="card"><h2>Relatório completo</h2><p class="hint">Com as secções escolhidas no separador Relatório. O tipo (detalhado ou simplificado) escolhe-se em cima.</p><iframe id="res-frame" sandbox src="${base}html" title="Relatório"></iframe></div>`;
   $("res-detail").innerHTML = h; $("res-detail").hidden = false; $("res-list-card").hidden = true;
+  const relink = () => {
+    $("res-detail").querySelectorAll("a[data-fmt]").forEach(a => { a.href = q(a.dataset.fmt, a.dataset.dl); });
+    $("res-frame").src = q("html", false);
+  };
+  $("res-level").onchange = relink; relink();
   $("back").onclick = () => { $("res-detail").hidden = true; $("res-list-card").hidden = false; loadResults(); };
   if (r.targets.some(t => (t.ports?.vulns?.vulns || []).length)) {
     $("res-detail").querySelectorAll('a[href*="/report."]').forEach(a => a.addEventListener("click", async ev => {
@@ -610,7 +629,7 @@ async function openResult(id) {
   $("mail-now").onclick = async () => {
     const to = prompt("Enviar o relatório para:", META.settings.report.email_to || ""); if (!to) return;
     say("res-msg", "A enviar…", true);
-    try { const x = await api(`/api/results/${encodeURIComponent(id)}/email`, "POST", {to}); say("res-msg", "Enviado para " + x.sent.join(", ") + ".", true); } catch (e) { say("res-msg", e.message); }
+    try { const x = await api(`/api/results/${encodeURIComponent(id)}/email`, "POST", {to, nivel: $("res-level").value.split(":")[0]}); say("res-msg", "Enviado para " + x.sent.join(", ") + ".", true); } catch (e) { say("res-msg", e.message); }
   };
   $("ips-now").onclick = async () => {
     show("portas");

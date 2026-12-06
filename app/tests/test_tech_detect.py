@@ -4,12 +4,15 @@ Uso:  python -m unittest tests.test_tech_detect -v   (a partir da pasta app/)
 """
 import asyncio
 import json
+import os
+import tempfile
 import sys
 import unittest
 from pathlib import Path
 
 import httpx
 
+os.environ.setdefault("FOOTPRINT_DATA", tempfile.mkdtemp(prefix="footprint-test-"))  # nunca escrever no app\data real
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from footprint.engine import tech_detect as td  # noqa: E402

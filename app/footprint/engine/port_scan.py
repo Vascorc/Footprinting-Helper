@@ -253,6 +253,21 @@ def _is_ip(value: str) -> bool:
         return False
 
 
+def _ip_version(value: str) -> int | None:
+    try:
+        return ipaddress.ip_address(value).version
+    except ValueError:
+        return None
+
+
+def split_by_family(targets: list[str]) -> list[tuple[list[str], bool]]:
+    """Separa os alvos em IPv4 e IPv6: o nmap não mistura as duas famílias e o IPv6 precisa de -6.
+    Devolve [(alvos, é_ipv6), ...], só com os grupos que têm alvos (IPv4 primeiro)."""
+    v4 = [t for t in targets if _ip_version(t) != 6]
+    v6 = [t for t in targets if _ip_version(t) == 6]
+    return [(group, is_v6) for group, is_v6 in ((v4, False), (v6, True)) if group]
+
+
 async def normalize_targets(raw: list[str], max_targets: int) -> tuple[list[str], list[str]]:
     """Aceita IPs e nomes (resolve-os); devolve (ips únicos, avisos). Nunca lança por um alvo inválido."""
     ips: list[str] = []
@@ -269,8 +284,10 @@ async def normalize_targets(raw: list[str], max_targets: int) -> tuple[list[str]
         if not found:
             warnings.append(f"Não foi possível resolver '{item}'; ignorado.")
             continue
-        if found[0] not in ips:
-            ips.append(found[0])
+        # Prefere o IPv4: o getaddrinfo pode pôr o IPv6 primeiro (Windows), e o IPv6 exige "nmap -6" à parte.
+        chosen = next((ip for ip in found if _ip_version(ip) == 4), found[0])
+        if chosen not in ips:
+            ips.append(chosen)
     if len(ips) > max_targets:
         warnings.append(f"{len(ips)} alvos pedidos; limitado aos primeiros {max_targets} por segurança.")
         ips = ips[:max_targets]
@@ -446,6 +463,8 @@ def build_nmap_args(options: PortScanOptions, targets: list[str], elevated: bool
 def preview_command(options: PortScanOptions, targets: list[str], elevated: bool | None = None) -> dict[str, Any]:
     """O comando nmap exato (para mostrar ao utilizador antes de o correr). Não executa nada."""
     built = build_nmap_args(options, targets, elevated)
+    if targets and all(_ip_version(t) == 6 for t in targets):
+        built["args"] = ["-6"] + built["args"]
     path = nmap_path() or "nmap"
     command = [path, *built["args"], "-oX", "<ficheiro temporário>", *targets]
     return {"command": command, "command_text": " ".join(_shell_quote(c) for c in command),
@@ -559,6 +578,16 @@ def describe_nmap(args: list[str], targets: list[str]) -> str:
     return " ".join(out)
 
 
+_ZERO_HOSTS_RX = re.compile(r"(?<![\d.])0 IP address(?:es)? \(0 hosts? up\)|(?<![\d.])0 hosts scanned", re.I)
+
+
+def nmap_scanned_nothing(xml_text: str, text: str) -> bool:
+    """True se o nmap terminou sem analisar nenhum alvo ("0 IP addresses", "0 hosts scanned" ou total="0")."""
+    if re.search(r"<hosts\b[^>]*\btotal=\"0\"", xml_text or ""):
+        return True
+    return bool(_ZERO_HOSTS_RX.search(text or ""))
+
+
 async def _run_nmap_once(path: str, args: list[str], targets: list[str], timeout: float) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="footprint-nmap-") as tmp:
         xml_path = Path(tmp) / "out.xml"
@@ -589,6 +618,14 @@ async def _run_nmap_once(path: str, args: list[str], targets: list[str], timeout
         parsed = _parse_nmap_xml(xml_path) if xml_path.exists() else {"hosts": []}
         parsed["command"] = argv
         parsed["output_files"] = [saved] if saved else []
+        # Output normal do nmap sem as linhas dos scripts ("|"), que já estão em "scripts"/"vulners": são as linhas
+        # que o relatório de configurações corretas cita (resumo, tabela de portas).
+        parsed["raw_output"] = "\n".join(ln for ln in out_text.strip().splitlines()
+                                         if ln.strip() and not ln.startswith("|"))[:20000]
+        if not parsed["hosts"] and nmap_scanned_nothing(xml_text, out_text + "\n" + err_text):
+            # O nmap sai com 0 mesmo quando não analisa nenhum alvo (ex.: IPv6 sem -6); isso não é um sucesso.
+            raise PortScanError("O nmap não analisou nenhum alvo (0 hosts) em " + ", ".join(targets) + ". "
+                                + (f"Mensagem do nmap: {err_text[:400]}" if err_text else "Sem detalhe do nmap."))
         if proc.returncode not in (0, None) and not parsed["hosts"]:
             raise PortScanError(f"O nmap terminou com erro ({proc.returncode}): {err_text[:400] or 'sem detalhe'}")
         if err_text:
@@ -629,22 +666,39 @@ async def run_nmap(options: PortScanOptions, targets: list[str], timeout: float 
     warnings: list[str] = []
     commands: list[list[str]] = []
     output_files: list[str] = []
-    for proto in chosen:
-        sub_options = options
-        if proto == "udp" and options.preset != "udp-comuns" and options.protocol != "udp":
-            sub_options = _udp_variant(options)
-        built = build_nmap_args(sub_options, targets, elevated)
-        if proto == "udp" and "-sU" not in built["args"]:
-            built["args"] = ["-sU"] + built["args"]
-        warnings += built["warnings"]
-        parsed = await _run_nmap_once(path, built["args"], targets, timeout / len(chosen))
-        all_hosts = _merge_hosts(all_hosts, parsed["hosts"])
-        commands.append(parsed["command"])
-        output_files += parsed.get("output_files", [])
-        if parsed.get("stderr"):
-            warnings.append(f"nmap (aviso): {parsed['stderr'][:300]}")
+    raw_outputs: list[dict[str, Any]] = []
+    groups = split_by_family(targets)          # IPv4 e IPv6 em comandos separados (o IPv6 com -6)
+    runs = len(chosen) * len(groups)
+    failures: list[str] = []
+    for group, is_v6 in groups:
+        for proto in chosen:
+            sub_options = options
+            if proto == "udp" and options.preset != "udp-comuns" and options.protocol != "udp":
+                sub_options = _udp_variant(options)
+            built = build_nmap_args(sub_options, group, elevated)
+            if proto == "udp" and "-sU" not in built["args"]:
+                built["args"] = ["-sU"] + built["args"]
+            if is_v6:
+                built["args"] = ["-6"] + built["args"]
+            warnings += [w for w in built["warnings"] if w not in warnings]
+            try:
+                parsed = await _run_nmap_once(path, built["args"], group, timeout / runs)
+            except PortScanError as exc:
+                if len(groups) == 1:
+                    raise
+                failures.append(str(exc))       # a outra família pode ter corrido bem
+                continue
+            all_hosts = _merge_hosts(all_hosts, parsed["hosts"])
+            commands.append(parsed["command"])
+            output_files += parsed.get("output_files", [])
+            raw_outputs.append({"command": parsed["command"], "output": parsed.get("raw_output", "")})
+            if parsed.get("stderr"):
+                warnings.append(f"nmap (aviso): {parsed['stderr'][:300]}")
+    if failures and not commands:
+        raise PortScanError(" ".join(failures))
+    warnings += failures
     return {"engine": "nmap", "hosts": all_hosts, "warnings": warnings, "commands": commands,
-            "output_files": output_files}
+            "output_files": output_files, "raw_outputs": raw_outputs}
 
 
 def _udp_variant(options: PortScanOptions) -> PortScanOptions:
