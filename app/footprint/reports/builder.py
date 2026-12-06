@@ -862,3 +862,16 @@ def generate_reports(result: dict[str, Any], options: dict[str, Any], organizati
             continue
         paths[fmt] = str(stem.with_suffix("." + fmt))
     return paths
+
+
+def email_pdfs(result: dict[str, Any], options: dict[str, Any] | None = None, organization: str = "",
+               out_dir: Path | None = None) -> list[str]:
+    """Os 3 PDF que vão por e-mail: detalhado (possíveis falhas), detalhado (configurações corretas) e simplificado.
+
+    Usa as secções e a gravidade mínima das opções; o nível e os formatos são sempre estes.
+    """
+    base = {k: v for k, v in (options or {}).items() if k != "part"}
+    base["formats"] = ["pdf"]
+    det = generate_reports(result, {**base, "level": "detalhado"}, organization, out_dir)
+    simple = generate_reports(result, {**base, "level": "simplificado"}, organization, out_dir)
+    return [det["pdf"], det["pdf_configuracoes"], simple["pdf"]]

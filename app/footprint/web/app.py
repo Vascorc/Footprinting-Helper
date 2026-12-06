@@ -155,10 +155,10 @@ def email_result(scan_id: str, payload: dict = Body(default={})) -> dict[str, An
     if not r:
         raise HTTPException(404, "Análise não encontrada.")
     settings = storage.load_settings()
-    options = {**settings["report"], "level": report_level(payload.get("nivel") or settings["report"].get("level"))}
-    paths = builder.generate_reports(r, options, settings.get("organization", ""))
+    org = settings.get("organization", "")
+    pdfs = builder.email_pdfs(r, settings["report"], org)      # sempre os 3 PDF: o nível não se escolhe aqui
     try:
-        sent = send_report(settings["smtp"], payload.get("to") or options.get("email_to", ""), r, list(paths.values()))
+        sent = send_report(settings["smtp"], payload.get("to") or settings["report"].get("email_to", ""), r, pdfs, org)
     except MailError as exc:
         raise HTTPException(400, str(exc))
     return {"sent": sent}
@@ -414,7 +414,8 @@ def test_email(payload: dict = Body(default={})) -> dict[str, Any]:
     s = storage.load_settings()
     fake = {"scan_id": "teste", "started_at": "-", "finished_at": "-", "targets": []}
     try:
-        return {"sent": send_report(s["smtp"], payload.get("to") or s["report"].get("email_to", ""), fake, [])}
+        return {"sent": send_report(s["smtp"], payload.get("to") or s["report"].get("email_to", ""), fake, [],
+                                    s.get("organization", ""))}
     except MailError as exc:
         raise HTTPException(400, str(exc))
 

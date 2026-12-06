@@ -133,8 +133,13 @@ Em Definições > E-mail escolha um de dois modos e ative o envio no separador R
   chave em <https://app.brevo.com/settings/keys/api> e cole-a nas Definições. Não é preciso escrever o
   remetente: "Testar ligação" confirma a chave e lê da conta os remetentes verificados (se houver vários,
   aparece uma lista para escolher). O envio é feito pela API do Brevo; a chave fica só em
-  `data/settings.json`, que nunca vai para o git. Os anexos Markdown e
-  JSON seguem com a extensão `.txt`, porque o Brevo não aceita essas extensões.
+  `data/settings.json`, que nunca vai para o git.
+
+Nos dois modos o e-mail é igual: em HTML, com as cores da aplicação (alvo, nível de risco, exposição, número de
+achados por gravidade e os principais achados) e uma versão em texto simples. Seguem sempre 3 PDF em anexo:
+possíveis falhas e configurações corretas (detalhados, para a equipa de TI) e o simplificado (direção e RH).
+Se os anexos passarem o limite (25 MB no SMTP, como o Gmail; 20 MB no Brevo) o envio é recusado com uma
+mensagem a explicar.
 
 ## O que analisa
 
@@ -238,7 +243,7 @@ app/               o projeto Python (pyproject.toml com as dependências)
 ```
 
 A pasta `app/data` (definições com palavras-passe, chaves e tokens, resultados, relatórios, varrimentos e
-outputs dos comandos) e a pasta `validacao/` (análises reais feitas para testar) estão no `.gitignore` e
+outputs dos comandos) e a pasta `app/validacao` (análises reais feitas para testar) estão no `.gitignore` e
 nunca vão para o repositório. Sem `settings.json` a aplicação usa os valores por omissão;
 `app/data/settings.example.json` mostra todas as definições, sem segredos.
 

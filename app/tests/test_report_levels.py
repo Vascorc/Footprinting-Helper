@@ -287,7 +287,7 @@ class FoundVsExplanation(unittest.TestCase):
         yield "exemplo", make_big_result()
         import glob
         import json
-        here = Path(__file__).resolve().parent.parent.parent / "validacao"
+        here = Path(__file__).resolve().parent.parent / "validacao"
         for fn in sorted(glob.glob(str(here / "**" / "*.json"), recursive=True)):
             data = json.loads(Path(fn).read_text(encoding="utf-8"))
             for t in data.get("targets", []):

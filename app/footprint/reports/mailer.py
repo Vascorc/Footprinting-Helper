@@ -16,6 +16,8 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
+from . import email_body
+
 
 class MailError(Exception):
     pass
@@ -28,6 +30,9 @@ BREVO_SENDERS_URL = "https://app.brevo.com/senders"
 BREVO_API = "https://api.brevo.com/v3/smtp/email"
 BREVO_SENDERS_API = "https://api.brevo.com/v3/senders"
 DEFAULT_SENDER_NAME = "Footprinting Helper"
+MB = 1024 * 1024
+# Tamanho máximo da mensagem (anexos em base64 + corpo): o Gmail aceita 25 MB; o Brevo, 20 MB por e-mail.
+SIZE_LIMIT = {"pessoal": 25 * MB, "brevo": 20 * MB}
 
 
 def mail_mode(smtp: dict[str, Any]) -> str:
@@ -42,8 +47,11 @@ def describe_sender(smtp: dict[str, Any]) -> str:
 
 
 def send_report(smtp: dict[str, Any], recipients: str | list[str], result: dict[str, Any],
-                attachments: list[str]) -> list[str]:
-    """Envia os relatórios em anexo. Devolve a lista de destinatários."""
+                attachments: list[str], organization: str = "") -> list[str]:
+    """Envia o e-mail (HTML com as cores da app + texto simples) com os relatórios em anexo.
+
+    Devolve a lista de destinatários. Os anexos normais são os 3 PDF de builder.email_pdfs().
+    """
     to = [r.strip() for r in (recipients.replace(";", ",").split(",") if isinstance(recipients, str) else recipients) if r.strip()]
     if not to:
         raise MailError("Nenhum destinatário definido.")
@@ -56,26 +64,20 @@ def send_report(smtp: dict[str, Any], recipients: str | list[str], result: dict[
     if not sender and not brevo:
         raise MailError("Remetente não configurado.")
 
-    targets = result.get("targets", [])
-    lines = [f"A análise de footprinting {result.get('scan_id')} terminou.", "",
-             f"Inicio: {result.get('started_at')}", f"Fim: {result.get('finished_at')}", ""]
-    for t in targets:
-        s = t.get("summary", {})
-        c = s.get("counts", {})
-        lines.append(f"- {t.get('target')}: exposição {s.get('exposure_score', 0)}/100 "
-                     f"({c.get('alta', 0)} alta, {c.get('media', 0)} media, {c.get('baixa', 0)} baixa)")
-    lines += ["", "O relatório segue em anexo. Contem informação sensível sobre a organização; não o reencaminhe para fora."]
-
-    subject = f"Relatório de footprinting: {', '.join(t.get('target', '') for t in targets)[:120]}"
     files = [Path(p) for p in attachments if Path(p).exists()]
+    subject = email_body.subject_for(result)
+    text = email_body.render_text(result, files, organization)
+    html_body = email_body.render_html(result, files, organization)
+    check_size(files, mail_mode(smtp), len(text.encode()) + len(html_body.encode()))
     if brevo:
-        return _send_brevo(smtp, sender, to, subject, "\n".join(lines), files)
+        return _send_brevo(smtp, sender, to, subject, text, files, html_body)
 
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = sender
     msg["To"] = ", ".join(to)
-    msg.set_content("\n".join(lines))
+    msg.set_content(text)
+    msg.add_alternative(html_body, subtype="html")
     for p in files:
         ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
         main, sub = ctype.split("/", 1)
@@ -99,7 +101,18 @@ def send_report(smtp: dict[str, Any], recipients: str | list[str], result: dict[
     return to
 
 
-def _send_brevo(cfg: dict[str, Any], sender: str, to: list[str], subject: str, text: str, files: list[Path]) -> list[str]:
+def check_size(files: list[Path], mode: str, body_bytes: int = 0) -> None:
+    """MailError se a mensagem passar o limite do servidor (os anexos crescem um terço com o base64)."""
+    total = body_bytes + sum((p.stat().st_size + 2) // 3 * 4 for p in files)
+    limit = SIZE_LIMIT.get(mode, SIZE_LIMIT["pessoal"])
+    if total > limit:
+        where = "do Brevo" if mode == "brevo" else "da maioria dos servidores (ex.: Gmail)"
+        raise MailError(f"O e-mail ficava com {total / MB:.1f} MB e o limite {where} é {limit // MB} MB. "
+                        "Reduza as secções do relatório (Definições > Relatórios) ou envie os PDF por outro meio.")
+
+
+def _send_brevo(cfg: dict[str, Any], sender: str, to: list[str], subject: str, text: str, files: list[Path],
+                html_body: str = "") -> list[str]:
     """Envio pela API transacional do Brevo (POST /v3/smtp/email)."""
     if not sender:      # ainda não foi escolhido: usar o primeiro remetente verificado da conta
         senders = brevo_senders(cfg["api_key"])
@@ -112,6 +125,8 @@ def _send_brevo(cfg: dict[str, Any], sender: str, to: list[str], subject: str, t
         "subject": subject,
         "textContent": text,
     }
+    if html_body:
+        payload["htmlContent"] = html_body
     if files:
         # O Brevo só aceita algumas extensões em anexo: o Markdown e o JSON seguem como .txt.
         payload["attachment"] = [{"content": base64.b64encode(p.read_bytes()).decode("ascii"),

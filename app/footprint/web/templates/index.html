@@ -134,7 +134,7 @@ ol.steps-list{margin:6px 0 10px 20px;padding:0;font-size:14px}ol.steps-list li{m
   </div>
   <div class="card">
     <h2>Envio por e-mail</h2>
-    <label class="chk"><input type="checkbox" id="rp-mail"><span>Enviar o relatório por e-mail quando o footprinting acabar</span></label>
+    <label class="chk"><input type="checkbox" id="rp-mail"><span>Enviar por e-mail quando o footprinting acabar (3 PDF: possíveis falhas, configurações corretas e simplificado)</span></label>
     <label for="rp-to">Destinatários (separados por vírgulas)</label><input type="text" id="rp-to" placeholder="seguranca@exemplo.pt">
     <p class="hint" id="rp-smtp-hint" style="margin-top:8px"></p>
     <div class="acts"><button class="b" id="rp-save">Guardar</button><span class="msg" id="rp-msg"></span></div>
@@ -644,7 +644,7 @@ async function openResult(id) {
   $("mail-now").onclick = async () => {
     const to = prompt("Enviar o relatório para:", META.settings.report.email_to || ""); if (!to) return;
     say("res-msg", "A enviar…", true);
-    try { const x = await api(`/api/results/${encodeURIComponent(id)}/email`, "POST", {to, nivel: $("res-level").value.split(":")[0]}); say("res-msg", "Enviado para " + x.sent.join(", ") + ".", true); } catch (e) { say("res-msg", e.message); }
+    try { const x = await api(`/api/results/${encodeURIComponent(id)}/email`, "POST", {to}); say("res-msg", "Enviado para " + x.sent.join(", ") + ".", true); } catch (e) { say("res-msg", e.message); }
   };
   $("ips-now").onclick = async () => {
     show("portas");

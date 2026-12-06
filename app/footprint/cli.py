@@ -62,7 +62,7 @@ outros comandos:
     o.add_argument("--nivel", choices=list(REPORT_LEVELS), default=None,
                    help="tipo de relatório: detalhado (equipa de TI) ou simplificado (direção e RH); "
                         "por omissão o das definições")
-    o.add_argument("--email", metavar="ENDERECO", help="envia o relatório por e-mail no fim (SMTP das definições)")
+    o.add_argument("--email", metavar="ENDERECO", help="envia por e-mail no fim os 3 PDF: detalhado (falhas e configurações corretas) e simplificado")
     o.add_argument("--no-save", action="store_true", help="não guarda a análise no histórico")
     o.add_argument("-q", "--quiet", action="store_true", help="só mostra o resumo final")
     o.add_argument("-v", "--verbose", action="store_true", help="mostra todos os achados, incluindo os de gravidade baixa")
@@ -151,8 +151,6 @@ def cmd_scan(argv: list[str]) -> int:
     for fmt, value in (("pdf", a.out_pdf), ("html", a.out_html), ("md", a.out_md), ("json", a.out_json)):
         if value:
             outputs[fmt] = Path(value)
-    if a.email and not outputs:
-        outputs["pdf"] = storage.REPORTS_DIR / f"{result.get('scan_id', 'relatorio')}_{level}.pdf"
     # O detalhado gera dois relatórios: possíveis falhas e configurações corretas (o JSON sai uma vez).
     jobs: list[tuple[str, Path, dict]] = []
     for fmt, path in outputs.items():
@@ -178,7 +176,8 @@ def cmd_scan(argv: list[str]) -> int:
         print(f"\nRelatórios ({level}): " + ", ".join(written))
     if a.email:
         try:
-            sent = send_report(settings["smtp"], a.email, result, written)
+            pdfs = builder.email_pdfs(result, options, org)   # os 3 PDF: 2 detalhados + simplificado
+            sent = send_report(settings["smtp"], a.email, result, pdfs, org)
             print("Relatório enviado para " + ", ".join(sent))
         except MailError as exc:
             print(c(f"E-mail não enviado: {exc}", "alta", color), file=sys.stderr)

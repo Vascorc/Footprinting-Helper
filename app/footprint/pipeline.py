@@ -16,6 +16,7 @@ from .config import MODULES, PRESETS, PortScanOptions, ScanConfig
 from .engine.port_scan import PortScanError, diff_scans, mode_label, scan_ips
 from .engine.scan import run_scan
 from .reports.builder import generate_reports
+from .reports.builder import email_pdfs
 from .reports.mailer import MailError, send_report
 
 
@@ -92,7 +93,9 @@ def execute(config: ScanConfig, report_options: dict[str, Any] | None = None,
         if progress:
             progress("e-mail", "a enviar")
         try:
-            sent = send_report(settings["smtp"], options.get("email_to", ""), result, list(result["reports"].values()))
+            org = settings.get("organization", "")
+            pdfs = email_pdfs(result, options, org, out_dir)       # sempre os 3 PDF (2 detalhados + simplificado)
+            sent = send_report(settings["smtp"], options.get("email_to", ""), result, pdfs, org)
             result["email"] = {"sent": True, "to": sent, "at": datetime.now().isoformat(timespec="seconds")}
         except MailError as exc:
             result["email"] = {"sent": False, "error": str(exc)}

@@ -3104,7 +3104,7 @@ class MainWindow(QMainWindow):
         b.addWidget(self.rep_ask_level)
 
         mbox, m = card("Enviar o relatório no fim de cada análise")
-        self.rep_mail = QCheckBox("Enviar o relatório por e-mail quando uma análise acabar")
+        self.rep_mail = QCheckBox("Enviar por e-mail quando uma análise acabar (3 PDF: possíveis falhas, configurações corretas e simplificado)")
         m.addWidget(self.rep_mail)
         mform = QFormLayout()
         self.rep_to = QLineEdit()
@@ -3532,14 +3532,11 @@ class MainWindow(QMainWindow):
         to, ok = QInputDialog.getText(self, "Enviar por e-mail", "Enviar o relatório para:", text=s["report"].get("email_to", ""))
         if not ok or not to.strip():
             return
-        level = self.ask_report_level()
-        if not level:
-            return
         result = self.current_result
 
-        def work() -> list[str]:
-            paths = builder.generate_reports(result, {**s["report"], "level": level}, s.get("organization", ""))
-            return send_report(s["smtp"], to, result, list(paths.values()))
+        def work() -> list[str]:       # vão sempre os 3 PDF: possíveis falhas, configurações corretas e simplificado
+            org = s.get("organization", "")
+            return send_report(s["smtp"], to, result, builder.email_pdfs(result, s["report"], org), org)
 
         self.info("A enviar…")
         self.bridge.run(work, lambda sent, err: self.error(str(err)) if err else self.info("Relatório enviado para " + ", ".join(sent)))
@@ -4111,7 +4108,7 @@ class MainWindow(QMainWindow):
             return
         fake = {"scan_id": "teste", "started_at": "-", "finished_at": "-", "targets": []}
         self.info("A enviar…")
-        self.bridge.run(lambda: send_report(s["smtp"], to, fake, []),
+        self.bridge.run(lambda: send_report(s["smtp"], to, fake, [], s.get("organization", "")),
                         lambda sent, err: self.error(str(err)) if err else self.info("E-mail de teste enviado."))
 
 
