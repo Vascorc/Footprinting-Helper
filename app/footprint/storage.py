@@ -29,9 +29,7 @@ DEFAULT_REPORT = {
 }
 DEFAULT_SETTINGS: dict[str, Any] = {
     "report": DEFAULT_REPORT,
-    # mode: "pessoal" (servidor SMTP) ou "brevo" (serviço limitado, pela API; api_key guardada só aqui).
-    "smtp": {"mode": "pessoal", "host": "", "port": 587, "username": "", "password": "", "sender": "", "security": "starttls",
-             "api_key": "", "sender_name": ""},
+    "smtp": {"host": "", "port": 587, "username": "", "password": "", "sender": "", "security": "starttls"},
     "flows": {},          # fluxos de procura criados pelo utilizador
     "default_flow": "completo",
     "organization": "",
@@ -73,6 +71,9 @@ def load_settings() -> dict[str, Any]:
             data[key] = {**value, **data.get(key, {})} if key in ("report", "smtp", "vuln_intel") else data.get(key, {})
         else:
             data.setdefault(key, value)
+    # Chaves de um modo de envio que já não existe (serviço Brevo): ignoradas e não voltam a ser gravadas.
+    for old in ("mode", "api_key", "sender_name"):
+        data["smtp"].pop(old, None)
     # A palavra-passe SMTP pode vir do ambiente, para não ficar em disco.
     if os.environ.get("FOOTPRINT_SMTP_PASSWORD"):
         data["smtp"]["password"] = os.environ["FOOTPRINT_SMTP_PASSWORD"]

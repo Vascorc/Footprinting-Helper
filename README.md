@@ -123,23 +123,14 @@ systemd no Linux).
 
 ### Envio por e-mail
 
-Em Definições > E-mail escolha um de dois modos e ative o envio no separador Relatório:
+Configure o SMTP em Definições e ative o envio no separador Relatório. No Gmail e no Outlook é
+preciso uma palavra-passe de aplicação. A palavra-passe fica em `data/settings.json`, só neste
+computador e fora do git; em alternativa, defina a variável de ambiente `FOOTPRINT_SMTP_PASSWORD`.
 
-- **Servidor pessoal (SMTP):** o servidor de e-mail da organização ou de uma conta. No Gmail e no Outlook é
-  preciso uma palavra-passe de aplicação. A palavra-passe fica em `data/settings.json`, só neste
-  computador; em alternativa, defina a variável de ambiente `FOOTPRINT_SMTP_PASSWORD`.
-- **Serviço limitado (Brevo, 300 e-mails por dia grátis):** para quem não tem servidor de e-mail. Crie uma
-  conta em <https://www.brevo.com/pt/>, verifique o remetente em <https://app.brevo.com/senders>, crie uma
-  chave em <https://app.brevo.com/settings/keys/api> e cole-a nas Definições. Não é preciso escrever o
-  remetente: "Testar ligação" confirma a chave e lê da conta os remetentes verificados (se houver vários,
-  aparece uma lista para escolher). O envio é feito pela API do Brevo; a chave fica só em
-  `data/settings.json`, que nunca vai para o git.
-
-Nos dois modos o e-mail é igual: em HTML, com as cores da aplicação (alvo, nível de risco, exposição, número de
-achados por gravidade e os principais achados) e uma versão em texto simples. Seguem sempre 3 PDF em anexo:
-possíveis falhas e configurações corretas (detalhados, para a equipa de TI) e o simplificado (direção e RH).
-Se os anexos passarem o limite (25 MB no SMTP, como o Gmail; 20 MB no Brevo) o envio é recusado com uma
-mensagem a explicar.
+O e-mail vai em HTML, com as cores da aplicação (alvo, nível de risco, exposição, número de achados por
+gravidade e os principais achados), e numa versão em texto simples. Seguem sempre 3 PDF em anexo: possíveis
+falhas e configurações corretas (detalhados, para a equipa de TI) e o simplificado (direção e RH). Se a
+mensagem passar os 25 MB (o limite do Gmail) o envio é recusado com uma mensagem a explicar.
 
 ## O que analisa
 

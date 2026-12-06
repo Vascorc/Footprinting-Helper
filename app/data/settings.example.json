@@ -29,15 +29,12 @@
     "ask_level": true
   },
   "smtp": {
-    "mode": "pessoal",
     "host": "",
     "port": 587,
     "username": "",
     "password": "",
     "sender": "",
-    "security": "starttls",
-    "api_key": "",
-    "sender_name": ""
+    "security": "starttls"
   },
   "flows": {},
   "default_flow": "completo",

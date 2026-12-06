@@ -21,7 +21,6 @@ from ..engine.email_analysis import analyze_email
 from ..engine.port_scan import PORT_PRESETS, RAJADA_WARNING, TIMING_LABELS, capabilities as port_scan_capabilities, preview_command
 from ..pipeline import all_flows, config_for, jobs
 from ..reports import builder
-from ..reports import mailer
 from ..reports.mailer import MailError, send_report
 from ..scheduler.scheduler import describe, run_schedule, scheduler, validate
 
@@ -57,9 +56,7 @@ async def local_only(request: Request, call_next):
 
 def _public_settings() -> dict[str, Any]:
     s = storage.load_settings()
-    s["smtp"] = {**s["smtp"], "password": MASK if s["smtp"].get("password") else "",
-                 "api_key": MASK if s["smtp"].get("api_key") else ""}
-    s["mail_via"] = mailer.describe_sender(s["smtp"])
+    s["smtp"] = {**s["smtp"], "password": MASK if s["smtp"].get("password") else ""}
     vi = s.get("vuln_intel", {})
     s["vuln_intel"] = {**vi, "cvedetails_token": MASK if vi.get("cvedetails_token") else "",
                        "nvd_api_key": MASK if vi.get("nvd_api_key") else ""}
@@ -371,14 +368,10 @@ def save_settings(payload: dict = Body(...)) -> dict[str, Any]:
     if "smtp" in payload:
         new = payload["smtp"]
         password = new.get("password", "")
-        api_key = str(new.get("api_key", "")).strip()
-        s["smtp"] = {"mode": "brevo" if new.get("mode") == "brevo" else "pessoal",
-                     "host": str(new.get("host", "")).strip(), "port": int(new.get("port") or 587),
+        s["smtp"] = {"host": str(new.get("host", "")).strip(), "port": int(new.get("port") or 587),
                      "username": str(new.get("username", "")).strip(), "sender": str(new.get("sender", "")).strip(),
                      "security": new.get("security") if new.get("security") in ("starttls", "ssl", "none") else "starttls",
-                     "password": s["smtp"].get("password", "") if password == MASK else password,
-                     "api_key": s["smtp"].get("api_key", "") if api_key == MASK else api_key,
-                     "sender_name": str(new.get("sender_name", "")).strip()[:120]}
+                     "password": s["smtp"].get("password", "") if password == MASK else password}
     if "organization" in payload:
         s["organization"] = str(payload["organization"])[:120]
     if "output_dir" in payload:
@@ -394,19 +387,6 @@ def save_settings(payload: dict = Body(...)) -> dict[str, Any]:
         s["dismissed_notices"] = sorted(set(s.get("dismissed_notices", [])) | {payload["dismiss_notice"]})
     storage.save_settings(s)
     return _public_settings()
-
-
-@app.post("/api/settings/test-brevo")
-def test_brevo(payload: dict = Body(default={})) -> dict[str, Any]:
-    """Testa a chave e devolve os remetentes verificados da conta (e o que vai ser usado)."""
-    smtp = storage.load_settings()["smtp"]
-    key = str(payload.get("api_key") or "").strip()
-    if not key or key == MASK:
-        key = smtp.get("api_key", "")
-    try:
-        return mailer.test_brevo(key, str(payload.get("sender") or smtp.get("sender") or ""))
-    except MailError as exc:
-        raise HTTPException(400, str(exc))
 
 
 @app.post("/api/settings/test-email")

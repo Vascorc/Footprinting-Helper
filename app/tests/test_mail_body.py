@@ -86,33 +86,68 @@ class Transports(unittest.TestCase):
         self.assertIn("text/html", types)
         self.assertEqual([p.get_filename() for p in parsed.walk() if p.get_filename()], NAMES)
 
-    def test_brevo_html_text_and_3_pdfs(self):
-        calls = []
-
-        class Fake:
-            def __init__(self, *a, **kw): pass
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
-            def request(self, method, url, json=None, headers=None):
-                calls.append(json)
-                return httpx.Response(201, json={"messageId": "1"})
-        with mock.patch.object(httpx, "Client", Fake):
-            mailer.send_report({"mode": "brevo", "api_key": "k", "sender": "s@exemplo.pt"}, "a@exemplo.pt", RESULT, pdfs())
-        body = calls[0]
-        self.assertIn("O que vai em anexo", body["htmlContent"])
-        self.assertIn("exposição 47/100", body["textContent"])
-        self.assertEqual([a["name"] for a in body["attachment"]], NAMES)
-
     def test_size_limit(self):
         files = pdfs()
-        big = Path(files[0])
-        with mock.patch.object(mailer, "SIZE_LIMIT", {"pessoal": 1000, "brevo": 1000}), \
+        Path(files[0]).write_bytes(b"x" * 2000)
+        with mock.patch.object(mailer, "SIZE_LIMIT", 1000), \
                 mock.patch("smtplib.SMTP", side_effect=AssertionError("não devia tentar enviar")):
-            big.write_bytes(b"x" * 2000)
             with self.assertRaisesRegex(mailer.MailError, "limite da maioria dos servidores"):
                 mailer.send_report({"host": "h", "sender": "x@e.pt", "security": "none"}, "a@e.pt", RESULT, files)
-            with self.assertRaisesRegex(mailer.MailError, "limite do Brevo"):
-                mailer.send_report({"mode": "brevo", "api_key": "k", "sender": "s@e.pt"}, "a@e.pt", RESULT, files)
+
+
+class OnlySmtp(unittest.TestCase):
+    """Só há envio por servidor SMTP: definições antigas do serviço Brevo carregam e são ignoradas."""
+
+    def setUp(self):
+        from footprint import storage
+        self.storage = storage
+        self.patch = mock.patch.object(storage, "SETTINGS_FILE", Path(tempfile.mkdtemp()) / "settings.json")
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+
+    def test_old_brevo_settings_load_as_smtp_and_are_not_saved_again(self):
+        self.storage.SETTINGS_FILE.write_text(
+            '{"smtp": {"mode": "brevo", "api_key": "xkeysib-antiga", "sender_name": "X", "host": "smtp.velho.pt"}}',
+            encoding="utf-8")
+        smtp = self.storage.load_settings()["smtp"]
+        self.assertEqual(smtp["host"], "smtp.velho.pt")
+        for key in ("mode", "api_key", "sender_name"):
+            self.assertNotIn(key, smtp)
+        self.storage.save_settings(self.storage.load_settings())
+        self.assertNotIn("xkeysib", self.storage.SETTINGS_FILE.read_text(encoding="utf-8"))
+        with mock.patch("smtplib.SMTP") as server, mock.patch.object(httpx, "Client", side_effect=AssertionError):
+            mailer.send_report({**smtp, "sender": "x@velho.pt", "security": "none"}, "a@e.pt", RESULT, [])
+        server.return_value.send_message.assert_called_once()
+
+    def test_no_brevo_left_in_mailer_web_or_desktop(self):
+        root = Path(__file__).resolve().parent.parent / "footprint"
+        for rel in ("reports/mailer.py", "web/app.py", "web/templates/index.html", "desktop/app.py"):
+            self.assertNotIn("brevo", (root / rel).read_text(encoding="utf-8").lower(), rel)
+        from footprint.web.app import app
+        self.assertNotIn("/api/settings/test-brevo", [r.path for r in app.routes])
+
+    def test_desktop_email_page_has_only_smtp_fields(self):
+        from PySide6.QtWidgets import QApplication
+        from footprint.desktop import app as desktop
+        qa = QApplication.instance() or QApplication([])
+        window = desktop.MainWindow(qa)
+        window.timer.stop()
+        window.open_settings("E-mail", reload=True)
+        try:
+            self.assertFalse(hasattr(window, "mail_mode_buttons"))
+            self.assertTrue(window.set_host.isVisibleTo(window.settings_dialog))
+            window.set_host.setText("smtp.exemplo.pt")
+            window.set_from.setText("seguranca@exemplo.pt")
+            self.assertTrue(window.save_settings_form())
+            smtp = self.storage.load_settings()["smtp"]
+            self.assertEqual((smtp["host"], smtp["sender"]), ("smtp.exemplo.pt", "seguranca@exemplo.pt"))
+            self.assertNotIn("api_key", smtp)
+            self.assertIn("smtp.exemplo.pt", window.rep_smtp_hint.text())
+        finally:
+            window.settings_dialog.close()
+            window.close()
 
 
 class ThreePdfs(unittest.TestCase):
