@@ -334,6 +334,11 @@ TOOLS: list[Tool] = [
      "how": "Liga-se ao servidor SMTP definido em Definições (STARTTLS ou SSL).",
      "contacts": "Servidor SMTP configurado", "module": "reports/mailer.py",
      "equivalent": "—"},
+    {"area": "Relatórios e automação", "name": "Brevo (API de e-mail)", "kind": "Serviço online",
+     "finds": "Envio do relatório por e-mail sem servidor próprio (plano gratuito: 300 e-mails por dia).",
+     "how": "POST https://api.brevo.com/v3/smtp/email com a chave da API das Definições e os relatórios em anexo.",
+     "contacts": "api.brevo.com (só quando o modo Brevo está escolhido)", "module": "reports/mailer.py",
+     "equivalent": "curl -X POST https://api.brevo.com/v3/smtp/email -H 'api-key: …'"},
 ]
 
 

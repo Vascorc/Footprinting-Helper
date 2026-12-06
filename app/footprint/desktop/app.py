@@ -34,6 +34,7 @@ from ..engine.port_scan import PORT_PRESETS, RAJADA_WARNING, RISKY_PORTS, TIMING
 from ..engine.scan import _collect_target_ips
 from ..pipeline import all_flows, config_for, jobs
 from ..reports import builder
+from ..reports import mailer
 from ..reports.mailer import MailError, send_report
 from ..scheduler.scheduler import describe, run_schedule, scheduler, validate
 
@@ -184,6 +185,8 @@ def apply_theme(app: QApplication, dark: bool) -> None:
                       (QPalette.Light, "card"), (QPalette.Dark, "line")):
         pal.setColor(role, QColor(c[key]))
     pal.setColor(QPalette.HighlightedText, QColor(c["accent_ink"]))
+    pal.setColor(QPalette.Link, QColor(c["accent"]))            # ligações legíveis nos dois temas
+    pal.setColor(QPalette.LinkVisited, QColor(c["accent"]))
     for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
         pal.setColor(QPalette.Disabled, role, QColor(c["muted"]))
     app.setPalette(pal)
@@ -349,6 +352,10 @@ def pill(text: str) -> QPushButton:
     b.setObjectName("pill")
     b.setCheckable(True)
     b.setCursor(Qt.PointingHandCursor)
+    # Quando fica escolhido o texto passa a negrito (mais largo): reservar já essa largura para não cortar.
+    f = QFont(b.font())
+    f.setWeight(QFont.DemiBold)
+    b.setMinimumWidth(QFontMetrics(f).horizontalAdvance(text) + 34)
     return b
 
 
@@ -3120,8 +3127,9 @@ class MainWindow(QMainWindow):
         self.rep_ask_level.setChecked(bool(rep.get("ask_level", True)))
         self.rep_mail.setChecked(bool(rep.get("email_enabled")))
         self.rep_to.setText(rep.get("email_to", ""))
-        self.rep_smtp_hint.setText(f"Envia através de {s['smtp']['host']}." if s["smtp"].get("host")
-                                   else "Preencha primeiro o servidor de e-mail (SMTP) acima.")
+        via = mailer.describe_sender(s["smtp"])
+        self.rep_smtp_hint.setText(f"Envia através de {via}." if via
+                                   else "Configure primeiro o envio de e-mail (servidor pessoal ou Brevo) na página E-mail.")
 
     def _report_from_form(self) -> dict[str, Any]:
         return {"sections": [k for k, cb in self.rep_sections.items() if cb.isChecked()],
@@ -3758,9 +3766,26 @@ class MainWindow(QMainWindow):
         lay.addStretch(1)
 
         lay = page("E-mail", "Servidor que envia os relatórios e envio automático no fim das análises.")
-        sbox, sv = card("Servidor de e-mail (SMTP)")
-        sv.addWidget(hint("Necessário para enviar relatórios. No Gmail e no Outlook use uma palavra-passe de aplicação, não a da conta. "
-                          f"A palavra-passe fica guardada só neste computador, em {storage.SETTINGS_FILE}."))
+        sbox, sv = card("Envio de e-mail")
+        # Escolha do modo de envio: servidor próprio (SMTP) ou o serviço Brevo (limitado, sem servidor).
+        mode_row = QHBoxLayout()
+        self.mail_mode_buttons: dict[str, QPushButton] = {}
+        for key, label in (("pessoal", "Servidor pessoal (SMTP)"),
+                           ("brevo", "Serviço limitado (Brevo, 300 e-mails/dia grátis)")):
+            b = pill(label)
+            b.setAutoExclusive(True)
+            b.clicked.connect(lambda _=False, k=key: self.set_mail_mode(k))
+            self.mail_mode_buttons[key] = b
+            mode_row.addWidget(b)
+        mode_row.addStretch(1)
+        sv.addLayout(mode_row)
+
+        self.smtp_panel = QWidget()
+        smtp_lay = QVBoxLayout(self.smtp_panel)
+        smtp_lay.setContentsMargins(0, 0, 0, 0)
+        smtp_lay.addWidget(hint("O servidor de e-mail da organização ou de uma conta. No Gmail e no Outlook use uma "
+                                "palavra-passe de aplicação, não a da conta. A palavra-passe fica guardada só neste "
+                                f"computador, em {storage.SETTINGS_FILE}."))
         sf = QFormLayout()
         self.set_host = QLineEdit()
         self.set_host.setPlaceholderText("smtp.gmail.com")
@@ -3778,7 +3803,55 @@ class MainWindow(QMainWindow):
         for label, widget in (("Servidor:", self.set_host), ("Porta:", self.set_port), ("Segurança:", self.set_sec),
                               ("Utilizador:", self.set_user), ("Palavra-passe:", self.set_pass), ("Remetente:", self.set_from)):
             sf.addRow(label, widget)
-        sv.addLayout(sf)
+        smtp_lay.addLayout(sf)
+        sv.addWidget(self.smtp_panel)
+
+        self.brevo_panel = QWidget()
+        bl = QVBoxLayout(self.brevo_panel)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.addWidget(hint("Para quem não tem servidor de e-mail: o Brevo envia os relatórios por si. O plano gratuito "
+                          "permite 300 e-mails por dia. A chave fica guardada só neste computador, em "
+                          f"{storage.SETTINGS_FILE}."))
+        self.brevo_links = QLabel(f"<a href='{mailer.BREVO_URL}'>Abrir o site do Brevo (criar conta grátis)</a>"
+                                  f" · <a href='{mailer.BREVO_KEYS_URL}'>chaves da API</a>"
+                                  f" · <a href='{mailer.BREVO_SENDERS_URL}'>verificar o remetente</a>")
+        self.brevo_links.setOpenExternalLinks(True)
+        self.brevo_links.setTextFormat(Qt.RichText)
+        bl.addWidget(self.brevo_links)
+        steps = QLabel("<ol style='margin:0'><li>Crie uma conta grátis no Brevo.</li>"
+                       "<li>Em Remetentes, adicione e verifique o e-mail que vai enviar os relatórios.</li>"
+                       "<li>Em SMTP e API &gt; Chaves da API, crie uma chave e cole-a abaixo.</li>"
+                       "<li>Carregue em Testar ligação: a app lê da conta o remetente verificado e passa a "
+                       "enviar com ele.</li></ol>")
+        steps.setTextFormat(Qt.RichText)
+        steps.setWordWrap(True)
+        bl.addWidget(steps)
+        bf = QFormLayout()
+        self.set_brevo_key = QLineEdit()
+        self.set_brevo_key.setEchoMode(QLineEdit.Password)
+        self.set_brevo_key.setPlaceholderText("xkeysib-…")
+        self.set_brevo_name = QLineEdit()
+        self.set_brevo_name.setPlaceholderText(mailer.DEFAULT_SENDER_NAME)
+        for label, widget in (("Chave da API:", self.set_brevo_key), ("Nome do remetente:", self.set_brevo_name)):
+            bf.addRow(label, widget)
+        # O remetente vem da conta (remetentes verificados); a lista só aparece se houver mais de um.
+        self.set_brevo_from = QComboBox()
+        self.set_brevo_from.currentTextChanged.connect(lambda _=None: self._brevo_sender_note())
+        bf.addRow("Enviar como:", self.set_brevo_from)
+        bl.addLayout(bf)
+        self.brevo_form = bf
+        brow = QHBoxLayout()
+        self.brevo_test = QPushButton("Testar ligação")
+        self.brevo_test.clicked.connect(self.test_brevo)
+        brow.addWidget(self.brevo_test)
+        self.brevo_status = hint("")
+        brow.addWidget(self.brevo_status, 1)
+        bl.addLayout(brow)
+        self.brevo_sender = hint("")
+        bl.addWidget(self.brevo_sender)
+        sv.addWidget(self.brevo_panel)
+        self.set_brevo_senders([])
+        self.set_mail_mode("pessoal")
         lay.addWidget(sbox)
         lay.addWidget(mail_box)
         lay.addStretch(1)
@@ -3887,6 +3960,12 @@ class MainWindow(QMainWindow):
         self.set_tray.setEnabled(self.tray is not None)
         self.set_ask.setEnabled(self.tray is not None)
         smtp = s["smtp"]
+        self.set_mail_mode(mailer.mail_mode(smtp))
+        self.set_brevo_key.setText(smtp.get("api_key", ""))
+        self.set_brevo_name.setText(smtp.get("sender_name", ""))
+        sender = smtp.get("sender", "") if mailer.mail_mode(smtp) == "brevo" else ""
+        self.set_brevo_senders([sender] if sender else [], sender)
+        self.brevo_status.setText("")
         self.set_host.setText(smtp.get("host", ""))
         self.set_port.setValue(int(smtp.get("port") or 587))
         self.set_sec.setCurrentIndex(max(0, self.set_sec.findData(smtp.get("security", "starttls"))))
@@ -3910,8 +3989,12 @@ class MainWindow(QMainWindow):
         s["organization"] = self.set_org.text().strip()
         s["keep_in_tray"] = self.set_tray.isChecked()
         s["ask_on_close"] = self.set_ask.isChecked()
-        s["smtp"] = {"host": self.set_host.text().strip(), "port": self.set_port.value(), "security": self.set_sec.currentData(),
-                     "username": self.set_user.text().strip(), "password": self.set_pass.text(), "sender": self.set_from.text().strip()}
+        brevo = self.mail_mode == "brevo"
+        s["smtp"] = {"mode": self.mail_mode,
+                     "host": self.set_host.text().strip(), "port": self.set_port.value(), "security": self.set_sec.currentData(),
+                     "username": self.set_user.text().strip(), "password": self.set_pass.text(),
+                     "sender": (self.set_brevo_from.currentText() if brevo else self.set_from.text()).strip(),
+                     "api_key": self.set_brevo_key.text().strip(), "sender_name": self.set_brevo_name.text().strip()}
         s["output_dir"] = self.set_outdir.text().strip()
         s["vuln_intel"] = {**s.get("vuln_intel", {}), "cvedetails_token": self.set_cvd.text().strip(),
                            "nvd_api_key": self.set_nvd.text().strip()}
@@ -3984,6 +4067,41 @@ class MainWindow(QMainWindow):
                            vuln_intel.FALSE_POSITIVE_NOTICE,
                            [("Continuar", True, QMessageBox.AcceptRole), ("Cancelar", False, QMessageBox.RejectRole)],
                            QMessageBox.Warning) is True
+
+    def set_mail_mode(self, mode: str) -> None:
+        """Mostra só os campos do modo escolhido: servidor pessoal (SMTP) ou Brevo."""
+        self.mail_mode = "brevo" if mode == "brevo" else "pessoal"
+        self.mail_mode_buttons[self.mail_mode].setChecked(True)
+        self.smtp_panel.setVisible(self.mail_mode == "pessoal")
+        self.brevo_panel.setVisible(self.mail_mode == "brevo")
+
+    def set_brevo_senders(self, senders: list[str], chosen: str = "") -> None:
+        """Preenche os remetentes verificados do Brevo; a escolha só fica visível se houver mais de um."""
+        self.set_brevo_from.blockSignals(True)
+        self.set_brevo_from.clear()
+        self.set_brevo_from.addItems(senders)
+        if chosen in senders:
+            self.set_brevo_from.setCurrentText(chosen)
+        self.set_brevo_from.blockSignals(False)
+        self.brevo_form.setRowVisible(self.set_brevo_from, len(senders) > 1)
+        self._brevo_sender_note()
+
+    def _brevo_sender_note(self) -> None:
+        sender = self.set_brevo_from.currentText()
+        self.brevo_sender.setText(f"Vai enviar como {sender} (remetente verificado no Brevo)." if sender else
+                                  "O remetente é lido da conta do Brevo quando carregar em Testar ligação.")
+
+    def test_brevo(self) -> None:
+        key, preferred = self.set_brevo_key.text().strip(), self.set_brevo_from.currentText()
+        self.brevo_status.setText("A testar…")
+
+        def done(res, err):
+            if err:
+                self.brevo_status.setText(str(err))
+                return
+            self.set_brevo_senders(res["senders"], res["sender"])
+            self.brevo_status.setText(res["message"])
+        self.bridge.run(lambda: mailer.test_brevo(key, preferred), done)
 
     def test_email(self) -> None:
         self.save_settings_form()

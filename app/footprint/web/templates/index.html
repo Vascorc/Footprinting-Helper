@@ -191,14 +191,29 @@ ol.steps-list{margin:6px 0 10px 20px;padding:0;font-size:14px}ol.steps-list li{m
     <label for="st-org">Nome que aparece na capa dos relatórios</label><input type="text" id="st-org">
   </div>
   <div class="card">
-    <h2>Servidor de e-mail (SMTP)</h2>
-    <p class="hint">Necessário para enviar relatórios. No Gmail e no Outlook use uma palavra-passe de aplicação, não a da conta. A palavra-passe fica guardada só neste computador, em <code>data/settings.json</code>.</p>
+    <h2>Envio de e-mail</h2>
+    <div class="acts" role="radiogroup" aria-label="Modo de envio" style="margin:0 0 10px">
+      <label><input type="radio" name="st-mode" id="st-mode-pessoal" value="pessoal" checked> Servidor pessoal (SMTP)</label>
+      <label style="margin-left:14px"><input type="radio" name="st-mode" id="st-mode-brevo" value="brevo"> Serviço limitado (Brevo, 300 e-mails/dia grátis)</label></div>
+    <div id="st-brevo" hidden>
+    <p class="hint">Para quem não tem servidor de e-mail: o Brevo envia os relatórios por si. O plano gratuito permite 300 e-mails por dia. A chave fica guardada só neste computador, em <code>data/settings.json</code>.</p>
+    <p><a href="https://www.brevo.com/pt/" target="_blank" rel="noopener">Abrir o site do Brevo (criar conta grátis)</a> · <a href="https://app.brevo.com/settings/keys/api" target="_blank" rel="noopener">chaves da API</a> · <a href="https://app.brevo.com/senders" target="_blank" rel="noopener">verificar o remetente</a></p>
+    <ol class="hint"><li>Crie uma conta grátis no Brevo.</li><li>Em Remetentes, adicione e verifique o e-mail que vai enviar os relatórios.</li><li>Em SMTP e API &gt; Chaves da API, crie uma chave e cole-a abaixo.</li><li>Carregue em Testar ligação: a app lê da conta o remetente verificado e passa a enviar com ele.</li></ol>
+    <div class="row"><div><label for="st-bkey">Chave da API</label><input type="password" id="st-bkey" autocomplete="new-password" placeholder="xkeysib-…"></div>
+    <div id="st-bfrom-row" hidden><label for="st-bfrom">Enviar como (remetente verificado)</label><select id="st-bfrom"></select></div>
+    <div><label for="st-bname">Nome do remetente</label><input type="text" id="st-bname" placeholder="Footprinting Helper"></div></div>
+    <div class="acts"><button class="s" id="st-btest">Testar ligação</button><span class="msg" id="st-bmsg"></span></div>
+    <p class="hint" id="st-bsender"></p>
+    </div>
+    <div id="st-smtp">
+    <p class="hint">O servidor de e-mail da organização ou de uma conta. No Gmail e no Outlook use uma palavra-passe de aplicação, não a da conta. A palavra-passe fica guardada só neste computador, em <code>data/settings.json</code>.</p>
     <div class="row"><div><label for="st-host">Servidor</label><input type="text" id="st-host" placeholder="smtp.gmail.com"></div>
     <div><label for="st-port">Porta</label><input type="number" id="st-port" value="587"></div>
     <div><label for="st-sec">Segurança</label><select id="st-sec"><option value="starttls">STARTTLS</option><option value="ssl">SSL/TLS</option><option value="none">Nenhuma</option></select></div></div>
     <div class="row"><div><label for="st-user">Utilizador</label><input type="text" id="st-user" autocomplete="off"></div>
     <div><label for="st-pass">Palavra-passe</label><input type="password" id="st-pass" autocomplete="new-password"></div></div>
     <label for="st-from">Remetente</label><input type="email" id="st-from" placeholder="footprint@exemplo.pt">
+    </div>
     <div class="acts"><button class="b" id="st-save">Guardar</button><button class="s" id="st-test">Enviar e-mail de teste</button><span class="msg" id="st-msg"></span></div>
   </div>
   <div class="card">
@@ -560,7 +575,7 @@ function renderReport() {
     `<option value="${esc(k)}" ${(r.level || "detalhado") === k ? "selected" : ""}>${esc(v.label)}: ${esc(v.audience)}</option>`).join("");
   const lvHint = () => { $("rp-level-hint").textContent = META.report_levels[$("rp-level").value].description; };
   $("rp-level").onchange = lvHint; lvHint();
-  $("rp-smtp-hint").textContent = META.settings.smtp.host ? "A enviar através de " + META.settings.smtp.host + "." : "Ainda falta configurar o servidor de e-mail no separador Definições.";
+  $("rp-smtp-hint").textContent = META.settings.mail_via ? "A enviar através de " + META.settings.mail_via + "." : "Ainda falta configurar o envio de e-mail (servidor pessoal ou Brevo) no separador Definições.";
 }
 $("rp-save").onclick = async () => {
   try {
@@ -675,7 +690,12 @@ $("em-go").onclick = async () => {
 function renderSettings() {
   const s = META.settings;
   $("st-org").value = s.organization || ""; $("st-host").value = s.smtp.host; $("st-port").value = s.smtp.port; $("st-sec").value = s.smtp.security;
-  $("st-user").value = s.smtp.username; $("st-pass").value = s.smtp.password; $("st-from").value = s.smtp.sender;
+  $("st-user").value = s.smtp.username; $("st-pass").value = s.smtp.password;
+  const brevo = s.smtp.mode === "brevo";
+  $("st-mode-" + (brevo ? "brevo" : "pessoal")).checked = true; mailMode();
+  $("st-from").value = brevo ? "" : s.smtp.sender;
+  brevoSenders(brevo && s.smtp.sender ? [s.smtp.sender] : [], brevo ? s.smtp.sender : "");
+  $("st-bkey").value = s.smtp.api_key || ""; $("st-bname").value = s.smtp.sender_name || "";
   $("st-outdir").value = s.output_dir || "";
   $("st-outnow").innerHTML = "Os ficheiros vão para: <code>" + esc(META.command_output.dir) + "</code> (fases: " +
     Object.keys(META.command_output.phases).map(esc).join(", ") + ")";
@@ -727,10 +747,34 @@ async function confirmDownload() {
 }
 $("st-save").onclick = async () => {
   try {
-    await api("/api/settings", "PUT", {organization: $("st-org").value, smtp: {host: $("st-host").value, port: +$("st-port").value, security: $("st-sec").value,
-      username: $("st-user").value, password: $("st-pass").value, sender: $("st-from").value}});
+    const brevo = $("st-mode-brevo").checked;
+    await api("/api/settings", "PUT", {organization: $("st-org").value, smtp: {mode: brevo ? "brevo" : "pessoal",
+      host: $("st-host").value, port: +$("st-port").value, security: $("st-sec").value,
+      username: $("st-user").value, password: $("st-pass").value, sender: (brevo ? $("st-bfrom") : $("st-from")).value,
+      api_key: $("st-bkey").value, sender_name: $("st-bname").value}});
     await loadMeta(); say("st-msg", "Guardado.", true);
   } catch (e) { say("st-msg", e.message); }
+};
+// Modo de envio: só os campos do modo escolhido ficam visíveis.
+// Remetentes verificados do Brevo: a lista só aparece se a conta tiver mais de um.
+function brevoSenders(list, chosen) {
+  const sel = $("st-bfrom");
+  sel.innerHTML = list.map(e => "<option" + (e === chosen ? " selected" : "") + ">" + esc(e) + "</option>").join("");
+  $("st-bfrom-row").hidden = list.length < 2; senderNote();
+}
+function senderNote() {
+  const v = $("st-bfrom").value;
+  $("st-bsender").textContent = v ? "Vai enviar como " + v + " (remetente verificado no Brevo)." : "O remetente é lido da conta do Brevo quando carregar em Testar ligação.";
+}
+$("st-bfrom").onchange = senderNote;
+function mailMode() { const b = $("st-mode-brevo").checked; $("st-brevo").hidden = !b; $("st-smtp").hidden = b; }
+$("st-mode-pessoal").onchange = mailMode; $("st-mode-brevo").onchange = mailMode;
+$("st-btest").onclick = async () => {
+  say("st-bmsg", "A testar…", true);
+  try {
+    const x = await api("/api/settings/test-brevo", "POST", {api_key: $("st-bkey").value, sender: $("st-bfrom").value});
+    brevoSenders(x.senders, x.sender); say("st-bmsg", x.message, true);
+  } catch (e) { say("st-bmsg", e.message); }
 };
 $("st-test").onclick = async () => {
   const to = prompt("Enviar o e-mail de teste para:", META.settings.report.email_to || $("st-from").value); if (!to) return;

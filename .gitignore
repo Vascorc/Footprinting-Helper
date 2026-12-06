@@ -1,6 +1,31 @@
-# Dados do utilizador: definições (inclui a palavra-passe do e-mail), resultados,
-# relatórios, varrimentos e rotinas. Nunca vão para o repositório.
-app/data/
+# Dados do utilizador: definições (palavra-passe do e-mail, chave do Brevo, tokens CVEdetails/NVD),
+# resultados, relatórios, varrimentos, outputs dos comandos, rotinas e cache. Nunca vão para o repositório.
+# Só o exemplo de definições (sem segredos) é partilhado.
+app/data/*
+!app/data/settings.example.json
+/data/
+settings.json
+schedules.json
+footprint.lock
+
+# Histórico de testes e de análises: resultados reais de reconhecimento de domínios de terceiros
+validacao/
+command-output/
+portscans/
+*_resultado.json
+*_detalhado.*
+*_detalhado_falhas.*
+*_detalhado_configuracoes-corretas.*
+*_simplificado.*
+*.log
+
+# Credenciais e segredos
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
 
 # Ambientes virtuais (o install cria .venv na raiz ou em app/)
 .venv/

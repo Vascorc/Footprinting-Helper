@@ -29,7 +29,9 @@ DEFAULT_REPORT = {
 }
 DEFAULT_SETTINGS: dict[str, Any] = {
     "report": DEFAULT_REPORT,
-    "smtp": {"host": "", "port": 587, "username": "", "password": "", "sender": "", "security": "starttls"},
+    # mode: "pessoal" (servidor SMTP) ou "brevo" (serviço limitado, pela API; api_key guardada só aqui).
+    "smtp": {"mode": "pessoal", "host": "", "port": 587, "username": "", "password": "", "sender": "", "security": "starttls",
+             "api_key": "", "sender_name": ""},
     "flows": {},          # fluxos de procura criados pelo utilizador
     "default_flow": "completo",
     "organization": "",

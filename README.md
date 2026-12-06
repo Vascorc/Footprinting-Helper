@@ -123,9 +123,18 @@ systemd no Linux).
 
 ### Envio por e-mail
 
-Configure o SMTP em Definições e ative o envio no separador Relatório. No Gmail e no Outlook é
-preciso uma palavra-passe de aplicação. A palavra-passe fica em `data/settings.json`, só neste
-computador; em alternativa, defina a variável de ambiente `FOOTPRINT_SMTP_PASSWORD`.
+Em Definições > E-mail escolha um de dois modos e ative o envio no separador Relatório:
+
+- **Servidor pessoal (SMTP):** o servidor de e-mail da organização ou de uma conta. No Gmail e no Outlook é
+  preciso uma palavra-passe de aplicação. A palavra-passe fica em `data/settings.json`, só neste
+  computador; em alternativa, defina a variável de ambiente `FOOTPRINT_SMTP_PASSWORD`.
+- **Serviço limitado (Brevo, 300 e-mails por dia grátis):** para quem não tem servidor de e-mail. Crie uma
+  conta em <https://www.brevo.com/pt/>, verifique o remetente em <https://app.brevo.com/senders>, crie uma
+  chave em <https://app.brevo.com/settings/keys/api> e cole-a nas Definições. Não é preciso escrever o
+  remetente: "Testar ligação" confirma a chave e lê da conta os remetentes verificados (se houver vários,
+  aparece uma lista para escolher). O envio é feito pela API do Brevo; a chave fica só em
+  `data/settings.json`, que nunca vai para o git. Os anexos Markdown e
+  JSON seguem com a extensão `.txt`, porque o Brevo não aceita essas extensões.
 
 ## O que analisa
 
@@ -227,6 +236,11 @@ app/               o projeto Python (pyproject.toml com as dependências)
   exemplos/        relatório e capturas de exemplo
   data/            resultados, relatórios, rotinas, varrimentos de portas e definições (criada ao usar)
 ```
+
+A pasta `app/data` (definições com palavras-passe, chaves e tokens, resultados, relatórios, varrimentos e
+outputs dos comandos) e a pasta `validacao/` (análises reais feitas para testar) estão no `.gitignore` e
+nunca vão para o repositório. Sem `settings.json` a aplicação usa os valores por omissão;
+`app/data/settings.example.json` mostra todas as definições, sem segredos.
 
 Decisões de desenho: o trabalho é quase todo espera de rede, por isso o motor é assíncrono
 (`asyncio` + `httpx`) e analisa vários alvos e páginas em paralelo. O CLI, a interface e o
