@@ -31,7 +31,7 @@ from .. import cmdlog, tools_catalog
 from ..engine import vuln_intel
 from ..engine.email_analysis import analyze_email
 from ..engine.provenance import finding_fact, finding_risk, refresh_findings
-from ..engine.port_scan import PORT_PRESETS, RAJADA_WARNING, RISKY_PORTS, TIMING_LABELS, capabilities as port_scan_capabilities, preview_command
+from ..engine.port_scan import PORT_PRESETS, RAJADA_WARNING, RISKY_PORTS, SCAN_TYPES, SCRIPT_LABELS, TIMING_LABELS, VULN_TODOS_WARNING, capabilities as port_scan_capabilities, preview_command
 from ..engine.scan import _collect_target_ips
 from ..pipeline import all_flows, config_for, jobs
 from ..reports import builder
@@ -1341,6 +1341,11 @@ INTENSITIES: dict[str, dict[str, Any]] = {
     "profundo": {"label": "Profundo",
                  "desc": "As 1000 portas mais comuns, versões, CVE e verificações básicas. Mais lento; encontra mais.",
                  "options": {"preset": "top1000", "service_version": True, "scripts": "vulners-basico"}},
+    "etapa3": {"label": "Etapa 3 (laboratório)",
+               "desc": "Pentest à VM autorizada: SYN, TCP e UDP, versões, SO, traceroute, enumeração dos serviços "
+                       "e vulnerabilidades (vulners e scripts 'vuln'). Precisa de administrador.",
+               "options": {"preset": "enumeracao", "protocol": "ambos", "scan_type": "syn", "mode": "rajada",
+                           "service_version": True, "os_detection": True, "traceroute": True, "scripts": "auditoria"}},
 }
 # Campos que dizem "onde" e não "com que intensidade": não contam para reconhecer a intensidade escolhida.
 SCOPE_FIELDS = {"enabled", "extra_ips", "exclude_ips", "max_targets", "interface", "vuln_lookup"}
@@ -1415,21 +1420,30 @@ class PortScanFieldSet(QWidget):
         self.scan_type = QComboBox()
         for label, key in (("Automático (recomendado)", "auto"), ("Ligação completa (não precisa de administrador)", "connect"),
                            ("Meia ligação, SYN (precisa de administrador/root)", "syn"), ("UDP", "udp"),
-                           ("Só ver se o IP responde (ping)", "ping")):
+                           ("Descoberta de hosts: quem responde (ping sweep, aceita redes)", "ping"),
+                           ("NULL, sem flags (-sN)", "null"), ("FIN (-sF)", "fin"), ("Xmas: FIN, URG e PSH (-sX)", "xmas"),
+                           ("ACK: mapear a firewall (-sA)", "ack"), ("IDLE com zombie (-sI)", "idle")):
             self.scan_type.addItem(label, key)
+            self.scan_type.setItemData(self.scan_type.count() - 1, SCAN_TYPES[key][1], Qt.ToolTipRole)
+        self.scan_type.currentIndexChanged.connect(self._update_visibility)
         form.addRow("Como verificar:", self.scan_type)
+        self.idle_zombie = QLineEdit()
+        self.idle_zombie.setPlaceholderText("IP de um anfitrião pouco usado")
+        self.idle_zombie_label = QLabel("Zombie:")
+        form.addRow(self.idle_zombie_label, self.idle_zombie)
         self.scripts = QComboBox()
-        for label, key in (("Nenhuma", "none"), ("Básicas: informação dos serviços", "basico"),
-                           ("Seguras: scripts 'safe' do nmap", "seguro"),
-                           ("Vulnerabilidades conhecidas (CVE e exploits)", "vulners"),
-                           ("Vulnerabilidades + básicas", "vulners-basico")):
-            self.scripts.addItem(label, key)
+        for key in ("none", "basico", "padrao", "seguro", "vulners", "vulners-basico", "enumeracao", "vuln-seguro",
+                    "vuln-todos", "auditoria"):
+            self.scripts.addItem(SCRIPT_LABELS[key], key)
+        self.scripts.setItemData(self.scripts.findData("vuln-todos"), VULN_TODOS_WARNING, Qt.ToolTipRole)
         form.addRow("Verificações extra:", self.scripts)
         self.custom.body_lay.addLayout(form)
         self.service_version = QCheckBox("Identificar a versão de cada serviço (necessário para encontrar CVE)")
         self.os_detection = QCheckBox("Identificar o sistema operativo (precisa de administrador/root)")
+        self.traceroute = QCheckBox("Traceroute: caminho de rede até ao alvo (precisa de administrador/root)")
         self.custom.body_lay.addWidget(self.service_version)
         self.custom.body_lay.addWidget(self.os_detection)
+        self.custom.body_lay.addWidget(self.traceroute)
 
         self.advanced = Collapsible("Tempo e alvos")
         af = QFormLayout()
@@ -1501,7 +1515,7 @@ class PortScanFieldSet(QWidget):
             box.toggled.connect(self._sync_intensity)
         for spin in self.findChildren(QSpinBox):
             spin.valueChanged.connect(self._sync_intensity)
-        for edit in (self.custom_ports, self.decoys, self.spoof_ip, self.spoof_mac_custom):
+        for edit in (self.custom_ports, self.decoys, self.spoof_ip, self.spoof_mac_custom, self.idle_zombie):
             edit.textChanged.connect(self._sync_intensity)
         self._fit_to_width()
         self.set_values({})
@@ -1548,6 +1562,9 @@ class PortScanFieldSet(QWidget):
         custom = self.preset.currentData() == "personalizado"
         self.custom_ports.setVisible(custom)
         self.custom_ports_label.setVisible(custom)
+        idle = self.scan_type.currentData() == "idle"
+        self.idle_zombie.setVisible(idle)
+        self.idle_zombie_label.setVisible(idle)
         custom_mac = self.spoof_mac_mode.currentData() == "custom"
         self.spoof_mac_custom.setVisible(custom_mac)
         self.spoof_mac_label.setVisible(custom_mac)
@@ -1564,6 +1581,7 @@ class PortScanFieldSet(QWidget):
             max_rate=self.max_rate.value(), host_timeout=self.host_timeout.value(),
             randomize_hosts=self.randomize_hosts.isChecked(), randomize_ports=self.randomize_ports.isChecked(),
             service_version=self.service_version.isChecked(), os_detection=self.os_detection.isChecked(),
+            traceroute=self.traceroute.isChecked(), idle_zombie=self.idle_zombie.text().strip(),
             scripts=self.scripts.currentData(), source_port=self.source_port.value(), spoof_mac=spoof_mac,
             decoys=decoys, fragment_packets=self.fragment_packets.isChecked(), mtu=self.mtu.value(),
             spoof_ip=self.spoof_ip.text().strip(), interface=self.interface.text().strip(), exclude_ips=exclude,
@@ -1585,6 +1603,8 @@ class PortScanFieldSet(QWidget):
         pick(self.scripts, o.scripts)
         self.service_version.setChecked(o.service_version)
         self.os_detection.setChecked(o.os_detection)
+        self.traceroute.setChecked(o.traceroute)
+        self.idle_zombie.setText(o.idle_zombie)
         pick(self.timing_override, o.timing_override)
         self.scan_delay_ms.setValue(o.scan_delay_ms)
         self.max_rate.setValue(o.max_rate)
@@ -1817,8 +1837,12 @@ class VulnView(QWidget):
             QDesktopServices.openUrl(QUrl(url))
 
 
-def open_ports_rows(hosts: list[dict[str, Any]]) -> list[list[Any]]:
+def open_ports_rows(hosts: list[dict[str, Any]], discovery: bool = False) -> list[list[Any]]:
     rows = []
+    if discovery:   # descoberta de hosts: uma linha por anfitrião ativo
+        return [[h["ip"], "ativo", h.get("mac") or "-", " ".join(x for x in (h.get("vendor"), ", ".join(h.get("hostnames", [])))
+                                                             if x) or "-"]
+                for h in hosts if h.get("status") == "up"]
     for h in hosts:
         open_ports = [p for p in h.get("ports", []) if p.get("state") == "open"]
         if not open_ports:
@@ -1887,6 +1911,7 @@ class PortScanDialog(QDialog):
         self.resize(760, 620)
         self.source_scan_id = source_scan_id
         self.job_id: str | None = None
+        self.portscan_id: str | None = None
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 18, 22, 16)
         lay.setSpacing(10)
@@ -1901,8 +1926,9 @@ class PortScanDialog(QDialog):
         fl = QVBoxLayout(self.form_area)
         fl.setContentsMargins(0, 0, 0, 0)
         fl.setSpacing(10)
-        fl.addWidget(QLabel("IPs ou nomes, um por linha:"))
+        fl.addWidget(QLabel("IPs, nomes, redes ou intervalos, um por linha:"))
         self.ips = QPlainTextEdit("\n".join(candidate_ips))
+        self.ips.setPlaceholderText("10.1.1.15\n10.1.1.0/24 (descoberta de hosts)\n10.1.1.1-50")
         self.ips.setMaximumHeight(90)
         fl.addWidget(self.ips)
         for n in notes:
@@ -1926,7 +1952,9 @@ class PortScanDialog(QDialog):
         self.vulns = VulnView()
         self.details = QPlainTextEdit()
         self.details.setReadOnly(True)
+        self.enum_table = make_table(["Gravidade", "Onde", "Achado", "Como corrigir"], stretch=[2, 3])
         self.result_tabs.addTab(self.table, "Portas abertas")
+        self.result_tabs.addTab(self.enum_table, "Enumeração")
         self.result_tabs.addTab(self.vulns, "Vulnerabilidades")
         self.result_tabs.addTab(self.details, "Detalhes técnicos")
         self.result_tabs.hide()
@@ -1944,10 +1972,19 @@ class PortScanDialog(QDialog):
         self.again = QPushButton("Alterar opções")
         self.again.clicked.connect(self.show_form)
         self.again.hide()
+        self.report_btn = QPushButton("Relatório PDF")
+        self.report_btn.setToolTip("Relatório da Etapa 3: descoberta, scanning, enumeração, vulnerabilidades e mitigação.")
+        self.report_btn.clicked.connect(self.make_report)
+        self.report_btn.hide()
+        self.import_btn = QPushButton("Importar Nessus/OpenVAS…")
+        self.import_btn.setToolTip("Junta os resultados do Nessus (.nessus) ou do OpenVAS (XML) a esta análise de IP.")
+        self.import_btn.clicked.connect(self.import_report)
         close = QPushButton("Fechar")
         close.clicked.connect(self.accept)
         row.addWidget(self.go)
         row.addWidget(self.again)
+        row.addWidget(self.report_btn)
+        row.addWidget(self.import_btn)
         row.addStretch(1)
         row.addWidget(close)
         lay.addLayout(row)
@@ -1999,17 +2036,35 @@ class PortScanDialog(QDialog):
         self.go.setEnabled(True)
         if job["status"] != "concluida":
             return self.msg.error(f"O varrimento falhou: {job.get('error', 'erro desconhecido')}. Veja as opções e tente de novo.")
-        record = storage.load_portscan(job["portscan_id"])
-        result = (record or {}).get("result") or {}
-        rows = open_ports_rows(result.get("hosts", []))
+        self.show_record(storage.load_portscan(job["portscan_id"]) or {"id": job["portscan_id"]})
+
+    def show_record(self, record: dict[str, Any]) -> None:
+        """Mostra uma análise de IP guardada (varrimento, descoberta ou relatório importado) nos separadores."""
+        self.portscan_id = record.get("id")
+        result = record.get("result") or {}
+        discovery = bool(result.get("discovery"))
+        rows = open_ports_rows(result.get("hosts", []), discovery)
         fill(self.table, rows)
         n_open = sum(1 for r in rows if r[1] != "-")
+        enum = result.get("enumeration") or {}
+        sev_label = {"alta": "Alta", "media": "Média", "baixa": "Baixa"}
+        enum_rows = [[sev_label.get(f["severity"], f["severity"]),
+                      f"{f['ip']} (anfitrião)" if f["port"] == "anfitrião" else f"{f['ip']}:{f['port']}", f["text"], f.get("fix", "")]
+                     for f in enum.get("findings", [])]
+        for imp in result.get("imports", []):
+            enum_rows += [[i["severity"].capitalize(), f"{i['ip']}:{i['port']}/{i['protocol']}", f"{i['name']} ({i['source']})",
+                           i.get("solution", "")] for i in imp["items"]]
+        fill(self.enum_table, enum_rows)
         vr = result.get("vulns") or {}
         self.vulns.set_vulns(vr.get("vulns", []), "Não foram encontradas vulnerabilidades conhecidas para as versões vistas. "
                              "Para as procurar, use a intensidade Normal ou Profunda (identifica versões).", vr.get("note", ""))
-        self.result_tabs.setTabText(0, f"Portas abertas ({n_open})")
-        self.result_tabs.setTabText(1, f"Vulnerabilidades ({len(vr.get('vulns', []))})")
-        out = f"Motor: {result.get('engine', '-')}\nGuardado como {job['portscan_id']}"
+        self.result_tabs.setTabText(0, f"Hosts ativos ({len(rows)})" if discovery else f"Portas abertas ({n_open})")
+        self.result_tabs.setTabText(1, f"Enumeração e achados ({len(enum_rows)})")
+        self.result_tabs.setTabText(2, f"Vulnerabilidades ({len(vr.get('vulns', []))})")
+        out = f"Motor: {result.get('engine', '-')}\nGuardado como {self.portscan_id}"
+        for host in enum.get("hosts", []):
+            if host.get("identity"):
+                out += f"\n\n{host['ip']}:\n" + "\n".join(f"  {k}: {v}" for k, v in host["identity"].items())
         if result.get("commands"):
             out += "\n\nComandos:\n" + "\n".join(" ".join(c) for c in result["commands"])
         if result.get("output_files"):
@@ -2026,7 +2081,62 @@ class PortScanDialog(QDialog):
         self.auth.hide()
         self.result_tabs.show()
         self.again.show()
-        self.msg.ok(f"Varrimento concluído: {n_open} porta(s) aberta(s), {len(vr.get('vulns', []))} vulnerabilidade(s) candidata(s).")
+        self.report_btn.show()
+        if discovery:
+            self.msg.ok(f"Descoberta concluída: {len(rows)} anfitrião(ões) ativo(s), já na lista de IPs. Para o varrimento "
+                        "completo clique em Alterar opções e escolha a intensidade 'Etapa 3 (laboratório)'.")
+            self.ips.setPlainText("\n".join(r[0] for r in rows))
+        else:
+            self.msg.ok(f"Concluído: {n_open} porta(s) aberta(s), {len(enum_rows)} achado(s), "
+                        f"{len(vr.get('vulns', []))} vulnerabilidade(s) candidata(s).")
+
+    def make_report(self) -> None:
+        record = storage.load_portscan(self.portscan_id) if self.portscan_id else None
+        if not record:
+            return self.msg.error("Faça primeiro uma análise ou importe um relatório.")
+        from ..pipeline import ip_report
+        try:
+            paths = ip_report(record, ["pdf"])
+        except Exception as exc:
+            return self.msg.error(f"Não foi possível gerar o relatório: {exc}")
+        self.msg.ok(f"Relatório guardado em {paths['pdf']}")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(paths["pdf"]))
+
+    def import_report(self) -> None:
+        name, _ = QFileDialog.getOpenFileName(self, "Importar relatório do Nessus ou do OpenVAS", "",
+                                              "Nessus ou OpenVAS (*.nessus *.xml);;Todos (*)")
+        if not name:
+            return
+        from ..pipeline import import_vuln_report
+        self.msg.ok("A importar e a priorizar os CVE (EPSS, CISA KEV, NVD)… pode demorar alguns minutos.")
+        self.import_btn.setEnabled(False)
+        box: dict[str, Any] = {}
+
+        def work() -> None:      # a priorização consulta a NVD com pausas: fora da thread da interface
+            try:
+                box["record"] = asyncio.run(import_vuln_report(name, self.portscan_id))
+            except Exception as exc:
+                box["error"] = exc
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        self._import_timer = QTimer(self)
+        self._import_timer.setInterval(500)
+
+        def check() -> None:
+            if thread.is_alive():
+                return
+            self._import_timer.stop()
+            self.import_btn.setEnabled(True)
+            if "error" in box:
+                return self.msg.error(f"Não foi possível importar: {box['error']}")
+            record = box["record"]
+            self.show_record(record)
+            imp = record["result"]["imports"][-1]
+            self.msg.ok(f"Importados {len(imp['items'])} achado(s) do {imp['format']} para a análise {record['id']}.")
+
+        self._import_timer.timeout.connect(check)
+        self._import_timer.start()
 
 
 class MainWindow(QMainWindow):
@@ -2669,6 +2779,26 @@ class MainWindow(QMainWindow):
         r2.addStretch(1)
         b.addLayout(r2)
         lay.addWidget(box)
+
+        ibox, ib = card("Análise de IP: scanning, enumeração e vulnerabilidades")
+        ib.addWidget(hint("Para uma máquina ou rede sem domínio (ex.: a VM do laboratório): descoberta de hosts numa rede, "
+                          "varrimento de portas com as técnicas das aulas, enumeração dos serviços, vulnerabilidades "
+                          "(nmap, Nessus e OpenVAS) e o relatório da Etapa 3 com a mitigação."))
+        ir = QHBoxLayout()
+        ip_go = QPushButton("Analisar IPs ou rede…")
+        ip_go.clicked.connect(self.new_ip_analysis)
+        ir.addWidget(ip_go)
+        self.ip_history = QComboBox()
+        self.ip_history.setMinimumContentsLength(24)
+        self.ip_history.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        ir.addWidget(self.ip_history, 1)
+        ip_open = QPushButton("Abrir")
+        ip_open.setToolTip("Ver uma análise de IP guardada, gerar o relatório ou importar o Nessus/OpenVAS para ela.")
+        ip_open.clicked.connect(self.open_ip_analysis)
+        ir.addWidget(ip_open)
+        ib.addLayout(ir)
+        lay.addWidget(ibox)
+        self.refresh_ip_history()
 
         jbox, j = card("Em segundo plano")
         self.jobs_table = make_table(["Início", "Alvos", "Estado", "Progresso", "Passo atual"])
@@ -3481,8 +3611,9 @@ class MainWindow(QMainWindow):
         self.res_level_buttons: dict[str, QPushButton] = {}
         # O detalhado tem dois relatórios (possíveis falhas e configurações corretas); o simplificado, um.
         views = [("detalhado", "Detalhado: possíveis falhas", REPORT_LEVELS["detalhado"][2]),
-                 ("configuracoes", "Detalhado: configurações corretas",
-                  "O que foi analisado e está bem configurado, com o comando usado, o excerto do output e a origem dos "
+                 ("configuracoes", "Detalhado: configurações corretas e dados obtidos",
+                  "Os dados obtidos (domínios, IPs, e-mails, telefones, pessoas, tecnologias) e o que foi analisado e "
+                  "está bem configurado, com o comando usado, o excerto do output e a origem dos "
                   "valores usados no comando."),
                  ("simplificado", "Simplificado (direção e RH)", REPORT_LEVELS["simplificado"][2])]
         for key, label, desc in views:
@@ -3668,6 +3799,31 @@ class MainWindow(QMainWindow):
 
     def _open_vuln(self, row: int, _column: int) -> None:
         self.res_vulns._open(row, _column)
+
+    def refresh_ip_history(self) -> None:
+        self.ip_history.clear()
+        items = storage.list_portscans()[:50]
+        if not items:
+            self.ip_history.addItem("Ainda não há análises de IP guardadas", None)
+        for r in items:
+            when = str(r.get("started_at") or "").replace("T", " ")[:16]
+            n = len(r.get("targets", []))
+            targets = ", ".join(r.get("targets", [])[:3]) + (f" e mais {n - 3}" if n > 3 else "")
+            self.ip_history.addItem(f"{when}  {targets}  ({r.get('open_ports', 0)} portas abertas)", r.get("id"))
+
+    def new_ip_analysis(self) -> None:
+        PortScanDialog(self, [], []).exec()
+        self.refresh_ip_history()
+
+    def open_ip_analysis(self) -> None:
+        pid = self.ip_history.currentData()
+        record = storage.load_portscan(pid) if pid else None
+        if not record:
+            return
+        dlg = PortScanDialog(self, record.get("targets", []), [])
+        dlg.show_record(record)
+        dlg.exec()
+        self.refresh_ip_history()
 
     def analyze_ips(self) -> None:
         if not self.current_result:

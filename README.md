@@ -113,6 +113,12 @@ footprint ports 203.0.113.10 --mode rajada         # nmap básico e rápido (top
 footprint ports --from-result 20260101-120000 -y   # usa os IPs de uma análise guardada, sem perguntar
 footprint ports 203.0.113.10 --dry-run             # só mostra o comando nmap, não executa nada
 footprint ports 203.0.113.10 --scripts vulners -y  # CVE e exploits públicos das versões, priorizados
+
+footprint ports 10.1.1.0/24 --scan-type ping -y    # descoberta de hosts numa rede (nmap -sn -PE)
+footprint ports 10.1.1.15 --etapa3 --report -y     # Etapa 3 completa + relatório PDF (ver abaixo)
+footprint ports 10.1.1.15 --scan-type xmas -y      # outras técnicas: null, fin, xmas, ack, idle --zombie IP
+footprint import-vulns scan.nessus --into ID       # juntar o Nessus (.nessus) ou o OpenVAS (XML) à análise ID
+footprint ip-report ID --formats pdf,md            # relatório de uma análise de IP guardada
 ```
 
 `footprint -h` e `footprint COMANDO -h` mostram todas as opções.
@@ -148,6 +154,29 @@ mensagem passar os 25 MB (o limite do Gmail) o envio é recusado com uma mensage
 | `competitiva` | Informação competitiva: fundação, fundadores, CEO, sede, país, setor e trabalhadores (Wikidata, pelo site oficial), primeira e última captura do site (Wayback Machine), um quadro "quando / como / quem / onde" e pesquisas prontas (Racius, eInforma, relatórios e contas, notícias, reputação, SimilarWeb, ofertas de emprego). |
 | `active` | `robots.txt`, `sitemap.xml`, `humans.txt`, `security.txt` e a assinatura da página 404. |
 | `ports` | **Análise de IP** (opcional, mais intrusiva — pede confirmação de autorização): varrimento de portas aos IPs do `http`/`dns`, com nmap (ou um scanner interno se não houver nmap). Dois modos: **conservador** (por omissão) só as portas de serviços conhecidos, com intervalos para não disparar alarmes de IDS/IPS; **rajada**, um nmap básico e rápido (top 1000 portas por omissão). Presets de portas (conhecidas, top 100/1000, web, bases de dados, administração remota, correio, todas, UDP comuns) ou uma lista própria; tipo de varrimento (automático/connect/SYN/UDP/ping), deteção de versão e de SO, scripts NSE seguros. Para exercícios de red/blue team: MAC e IP de origem falsificados, decoys e fragmentação de pacotes — só funcionam com o nmap e privilégios de administrador/root, e ficam avisadas e ignoradas sem isso. Mostra o comando nmap exato antes de correr, compara com o varrimento anterior aos mesmos IPs (portas que abriram/fecharam) e guarda um histórico próprio (`data/portscans`). Usa-se dentro de um fluxo (ex.: `infra-portas`) ou à parte, com `footprint ports` ou o botão "Analisar IPs…". |
+
+### Análise de IP: Etapa 3 (scanning, enumeração e vulnerabilidades)
+
+Para a máquina virtual do laboratório (ou qualquer IP autorizado), sem precisar de um domínio. Na aplicação:
+**Analisar → Análise de IP → Analisar IPs ou rede…**; na linha de comandos: `footprint ports`.
+
+| Fase (aula) | O que a aplicação faz | Como |
+|---|---|---|
+| Descoberta de hosts (04) | Lista os anfitriões ativos numa rede ou intervalo, com MAC e fabricante, e guarda a lista (um por linha). | `nmap -sn -PE -PP -PS… -PA…` ("Como verificar: descoberta de hosts") |
+| Scanning (04) | Portas TCP e UDP com a técnica escolhida: connect, SYN, UDP, NULL, FIN, Xmas, ACK, IDLE; versões, SO e traceroute; evasão (decoys, fragmentação, MAC/IP de origem, tempos T0-T5). | `nmap -sT/-sS/-sU/-sN/-sF/-sX/-sA/-sI -sV -O --traceroute` |
+| Banners (04) | Banner de cada serviço (banner grabbing ativo). | `-sV --script banner` |
+| Enumeração (05) | NetBIOS/SMB, SNMP, LDAP, SMTP, DNS, FTP, IPsec, VoIP, HTTP, SSH, RDP, bases de dados, NFS/RPC: nome, domínio, SO, partilhas, utilizadores, grupos e configurações; achados com a contramedida dos slides. | 62 scripts NSE sem força bruta (`engine/enumeration.py`) |
+| Vulnerabilidades (06) | CVE pela versão (vulners), falhas confirmadas pelos scripts `vuln`, e os resultados do Nessus e do OpenVAS importados; tudo priorizado por CVSS, EPSS e CISA KEV. | `--script vulners,(vuln and safe)`; `footprint import-vulns` |
+| Mitigação e relatório | Relatório PDF/HTML/MD com as 7 secções da Etapa 3, os comandos reais e os equivalentes dos slides (enum4linux, snmpwalk, rpcclient, ldapsearch…). | `--report` ou o botão "Relatório PDF" |
+
+A intensidade **Etapa 3 (laboratório)** junta tudo: portas dos serviços de enumeração em TCP e UDP, SYN, versões,
+SO, traceroute e os scripts "auditoria" (`-sC`, banners, enumeração, vulners e `vuln and safe`). Precisa do nmap e
+de administrador/root (UDP, SYN, -O e traceroute). Os scripts `vuln` completos (intrusivos) só estão em
+"Verificações extra" e avisam antes. O Nessus e o OpenVAS correm à parte no Kali (ver os guias de instalação da
+cadeira); exporte o relatório (`.nessus` ou XML) e use **Importar Nessus/OpenVAS…** na janela da análise de IP.
+
+Ordem sugerida: 1) descoberta de hosts na rede do laboratório; 2) Etapa 3 ao IP escolhido; 3) Nessus e OpenVAS ao
+mesmo IP e importar para a mesma análise; 4) Relatório PDF.
 
 ### Vulnerabilidades (CVE) e prioridade de correção
 
@@ -218,10 +247,11 @@ dist/              instalar, desinstalar e linha de comandos (.bat para Windows,
   installer/       o assistente de instalação/desinstalação (Tk) e a sua lógica (core.py)
 app/               o projeto Python (pyproject.toml com as dependências)
   footprint/
-    engine/        módulos de análise e orquestrador (scan.py); port_scan.py é a Análise de IP (nmap/scanner interno)
+    engine/        módulos de análise e orquestrador (scan.py); port_scan.py é a Análise de IP (nmap/scanner interno),
+                   enumeration.py a enumeração e os scripts vuln, scanner_import.py a importação Nessus/OpenVAS
     pipeline.py    analisar -> guardar -> relatório -> e-mail; execução em background
     scheduler/     rotinas (APScheduler)
-    reports/       PDF, HTML, Markdown, JSON e envio SMTP
+    reports/       PDF, HTML, Markdown, JSON e envio SMTP; ip_report.py é o relatório da Análise de IP (Etapa 3)
     desktop/       aplicação de janela (Qt, PySide6)
     web/           interface alternativa no browser (FastAPI), para servidores sem ecrã
     assets/        logótipo e ícones

@@ -28,8 +28,8 @@ TOP_FINDINGS = 5
 ATTACHMENT_INFO = (
     ("_detalhado_falhas.pdf", "Possíveis falhas", "equipa de TI",
      "o que foi encontrado, porque é um risco e como corrigir, com os comandos e os outputs que o provam."),
-    ("_detalhado_configuracoes-corretas.pdf", "Configurações corretas", "equipa de TI",
-     "o que foi verificado e está bem configurado, com o comando e a parte do output que o mostra."),
+    ("_detalhado_configuracoes-corretas.pdf", "Configurações corretas e dados obtidos", "equipa de TI",
+     "os dados descobertos (domínios, IPs, contactos, tecnologias) e o que foi verificado e está bem configurado, com o comando e a parte do output que o mostra."),
     ("_simplificado.pdf", "Simplificado", "direção e RH",
      "o resumo sem termos técnicos: o nível de risco, o impacto no negócio e o que pedir à equipa."),
 )

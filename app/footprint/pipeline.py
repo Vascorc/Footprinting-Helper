@@ -71,6 +71,47 @@ async def run_port_scan(targets: list[str], options: PortScanOptions, source_sca
     return record
 
 
+async def import_vuln_report(path: str, into_id: str | None = None, vuln_lookup: bool = True,
+                             include_info: bool = False, progress: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """Importa um relatório do Nessus (.nessus) ou do OpenVAS (XML) para a análise de IP.
+
+    Com ``into_id`` junta-o a um varrimento já guardado (ex.: o do nmap à mesma VM), senão cria um registo novo.
+    Os CVE entram na mesma priorização (EPSS, CISA KEV, NVD) que os do nmap.
+    """
+    from .engine import scanner_import, vuln_intel
+    imported = scanner_import.parse_file(path)
+    base = storage.load_portscan(into_id) if into_id else None
+    if into_id and not base:
+        raise PortScanError(f"Análise de IP '{into_id}' não encontrada.")
+    result = (base or {}).get("result") or {"engine": imported["format"], "hosts": [], "warnings": [], "commands": [],
+                                             "output_files": []}
+    scanner_import.merge_into(result, imported, include_info)
+    result["targets"] = sorted({h["ip"] for h in result["hosts"]})
+    if vuln_lookup and any(p.get("vulners") for h in result["hosts"] for p in h.get("ports", [])):
+        try:
+            vulns = await vuln_intel.analyze(result, progress)
+            if vulns:
+                result["vulns"] = vulns
+        except Exception as exc:  # a priorização nunca impede a importação
+            result.setdefault("warnings", []).append(f"Não foi possível priorizar os CVE: {type(exc).__name__}: {exc}")
+    if base:
+        base["result"] = result
+        base["targets"] = result["targets"]
+        return storage.save_portscan(base)
+    return storage.save_portscan({"targets": result["targets"], "options": {}, "result": result, "source_scan_id": None,
+                                  "started_at": datetime.now().isoformat(timespec="seconds"),
+                                  "imported_from": imported["format"]})
+
+
+def ip_report(record: dict[str, Any], formats: list[str] | None = None, out_dir: Any = None,
+              organization: str | None = None) -> dict[str, str]:
+    """Relatório da análise de IP (Etapa 3): descoberta, scanning, enumeração, vulnerabilidades e mitigação."""
+    from .reports.ip_report import generate_ip_report
+    settings = storage.load_settings()
+    org = settings.get("organization", "") if organization is None else organization
+    return generate_ip_report(record, formats or ["pdf"], org, out_dir)
+
+
 def execute(config: ScanConfig, report_options: dict[str, Any] | None = None,
             progress: Callable[[str, str], None] | None = None, schedule_name: str | None = None,
             out_dir=None) -> dict[str, Any]:

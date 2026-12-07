@@ -45,7 +45,8 @@ class PortScanOptions:
     preset: str = "conhecidas"       # chave de engine.port_scan.PORT_PRESETS
     custom_ports: str = ""           # usado quando preset == "personalizado" (ex.: "22,80,8000-8100")
     protocol: str = "tcp"            # "tcp" | "udp" | "ambos"
-    scan_type: str = "auto"          # "auto" | "connect" | "syn" | "udp" | "ping"
+    scan_type: str = "auto"          # "auto" | "connect" | "syn" | "udp" | "ping" | "null" | "fin" | "xmas" | "ack" | "idle"
+    idle_zombie: str = ""            # -sI: anfitrião "zombie" (pouco usado) para o varrimento IDLE
     timing_override: str = ""       # "" (segue o 'mode') | "T0".."T5"
     scan_delay_ms: int = 0
     max_rate: int = 0
@@ -54,7 +55,9 @@ class PortScanOptions:
     randomize_ports: bool = True
     service_version: bool = True
     os_detection: bool = False
-    scripts: str = "vulners"        # "none" | "basico" | "seguro" | "vulners" | "vulners-basico" (vulners por omissão:
+    traceroute: bool = False         # --traceroute: caminho de rede até ao alvo (precisa de administrador/root)
+    scripts: str = "vulners"        # chave de engine.port_scan.SCRIPT_SETS: "none" | "basico" | "padrao" | "seguro" |
+                                     # "enumeracao" | "vuln-seguro" | "vuln-todos" | "vulners" | "vulners-basico" | "auditoria" (vulners por omissão:
                                      # versões dos serviços + CVE/exploits/correções conhecidos, sem atacar o alvo)
     vuln_lookup: bool = True         # com o vulners: enriquecer os CVE com EPSS, CISA KEV, NVD (e cvedetails)
     source_port: int = 0

@@ -1,4 +1,4 @@
-"""Relatório "Configurações corretas": o que a análise verificou e está bem configurado.
+"""Relatório "Configurações corretas e dados obtidos": os dados descobertos e o que a análise verificou e está bem configurado.
 
 Complementa o relatório detalhado de possíveis falhas. Cada verificação positiva traz o que foi analisado e porque
 importa, a ferramenta, o comando (o exato quando a aplicação corre um programa, como o nmap; senão o equivalente
@@ -515,15 +515,19 @@ def summary_sentence(result: dict[str, Any]) -> str:
 def build_good_blocks(result: dict[str, Any], options: dict[str, Any]) -> list[Block]:
     from ..config import MODULES
     from .builder import CODE, F, H, L, P, T
+    from .data_inventory import build_data_blocks
 
     extra_ips = ((result.get("config") or {}).get("port_scan") or {}).get("extra_ips") or []
     blocks: list[Block] = []
     per_target = [(t, good_checks(t, extra_ips)) for t in result.get("targets", [])]
     blocks.append(P(f"{summary_sentence(result)}. Este relatório complementa o de possíveis falhas: "
-                    "mostra o que foi analisado e está bem, com o comando usado, a parte do output que o comprova e de "
-                    "onde vieram os valores usados no comando."))
+                    "mostra primeiro os dados obtidos (domínios, IPs, contactos, pessoas, tecnologias) e depois o que "
+                    "foi analisado e está bem, com o comando usado, a parte do output que o comprova e de onde vieram "
+                    "os valores usados no comando."))
     for t, checks in per_target:
         blocks.append(H(t.get("target", "?"), 1))
+        blocks.extend(build_data_blocks(t))
+        blocks.append(H("Configurações corretas"))
         by_area: dict[str, list[dict[str, Any]]] = {}
         for c in checks:
             by_area.setdefault(c["area"], []).append(c)

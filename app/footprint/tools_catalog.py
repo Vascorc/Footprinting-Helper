@@ -23,7 +23,7 @@ class Tool(TypedDict):
 # Ordem dos filtros na página.
 AREAS: list[str] = ["HTTP", "Tecnologias", "Código-fonte", "URLs e ficheiros", "Crawler e documentos", "DNS", "WHOIS",
                     "Rede", "Motores de pesquisa", "Informação competitiva", "Ficheiros públicos", "Portas",
-                    "Vulnerabilidades", "E-mail", "Relatórios e automação"]
+                    "Enumeração", "Vulnerabilidades", "E-mail", "Relatórios e automação"]
 KINDS: list[str] = ["Biblioteca Python", "Programa externo", "Serviço online", "Técnica própria"]
 
 TOOLS: list[Tool] = [
@@ -266,8 +266,49 @@ TOOLS: list[Tool] = [
      "how": "Compara o resultado com o último varrimento guardado em data/portscans.",
      "contacts": "Nenhum (local)", "module": "engine/port_scan.py (diff_scans)",
      "equivalent": "ndiff"},
+    {"area": "Portas", "name": "nmap -sn (descoberta de hosts)", "kind": "Programa externo",
+     "finds": "Que anfitriões estão ligados numa rede ou intervalo (10.1.1.0/24, 10.1.1.1-50), com MAC e fabricante.",
+     "how": "Ping sweep com ICMP echo (-PE) e timestamp (-PP) e sondas TCP SYN/ACK a portas comuns, sem varrer portas. "
+            "Guarda a lista dos hosts ativos (um por linha) em command-output/host-discovery.",
+     "contacts": "Alvo (a rede indicada)", "module": "engine/port_scan.py (expand_target, DISCOVERY_PROBES)",
+     "equivalent": "nmap -sn -PE, netdiscover, Angry IP Scanner, hping3"},
+    {"area": "Portas", "name": "Técnicas de varrimento do nmap", "kind": "Programa externo",
+     "finds": "Estado das portas com cada técnica da aula: connect (-sT), SYN (-sS), UDP (-sU), NULL/FIN/Xmas "
+              "(-sN/-sF/-sX), ACK (-sA, mapa da firewall) e IDLE (-sI com zombie).",
+     "how": "Escolhida em 'Como verificar'. As que criam pacotes em bruto precisam de administrador/root; sem isso "
+            "são ignoradas com aviso.",
+     "contacts": "Alvo (no IDLE, também o zombie)", "module": "engine/port_scan.py (SCAN_TYPES)",
+     "equivalent": "nmap, hping3, unicornscan, masscan"},
+    {"area": "Portas", "name": "Banner grabbing, SO e traceroute", "kind": "Programa externo",
+     "finds": "Banner e versão de cada serviço, sistema operativo provável e caminho de rede até ao alvo.",
+     "how": "nmap -sV com o script banner, -O e --traceroute.",
+     "contacts": "Alvo", "module": "engine/port_scan.py",
+     "equivalent": "telnet, nc -v <IP> 80, nmap -A"},
+
+    # ---------------------------------------------------------------- Enumeração
+    {"area": "Enumeração", "name": "Scripts NSE de enumeração", "kind": "Programa externo",
+     "finds": "NetBIOS/SMB (nome, domínio, SO, partilhas, utilizadores, grupos, SMBv1, assinatura), SNMP (sistema, "
+              "interfaces, processos, utilizadores Windows), LDAP (rootDSE), SMTP (comandos, VRFY/EXPN, open relay), "
+              "DNS (AXFR, recursão), FTP anónimo, IKE, SIP, HTTP (métodos, diretórios), SSH (algoritmos), RDP, bases "
+              "de dados, NFS/RPC.",
+     "how": "Uma só passagem do nmap com 62 scripts NSE sem força bruta; cada um só corre se a porta do serviço "
+            "estiver aberta. Os outputs vão para o relatório e geram achados com a contramedida dos slides.",
+     "contacts": "Alvo", "module": "engine/enumeration.py",
+     "equivalent": "enum4linux(-ng), rpcclient, nxc smb, nbtscan, snmpwalk, snmp-check, onesixtyone, ldapsearch, "
+                   "smtp-user-enum, dnsrecon, ike-scan, svmap, AutoRecon"},
 
     # ---------------------------------------------------------------- Vulnerabilidades
+    {"area": "Vulnerabilidades", "name": "Scripts NSE da categoria vuln", "kind": "Programa externo",
+     "finds": "Vulnerabilidades confirmadas pelo próprio script (ex.: ms17-010, backdoor do vsftpd) com os CVE.",
+     "how": "nmap --script \"vuln and safe\" (ou a categoria vuln inteira, intrusiva, só em laboratório). Os CVE "
+            "entram na mesma priorização que os do vulners.",
+     "contacts": "Alvo", "module": "engine/enumeration.py (parse_vuln_scripts)",
+     "equivalent": "nmap --script vuln, Nessus, OpenVAS"},
+    {"area": "Vulnerabilidades", "name": "Importação Nessus e OpenVAS", "kind": "Técnica própria",
+     "finds": "Os achados do Nessus (.nessus) e do OpenVAS/GVM (XML) com gravidade, CVSS, CVE e solução.",
+     "how": "Lê o relatório exportado, junta-o à análise de IP da mesma máquina e prioriza os CVE (EPSS, CISA KEV, NVD).",
+     "contacts": "Nenhum (local; a priorização consulta EPSS/KEV/NVD)", "module": "engine/scanner_import.py",
+     "equivalent": "Nessus Essentials, OpenVAS/GVM"},
     {"area": "Vulnerabilidades", "name": "Script NSE vulners", "kind": "Programa externo",
      "finds": "CVE e exploits públicos conhecidos para o produto e versão de cada serviço.",
      "how": "O nmap envia o produto/versão detetado (-sV) ao vulners.com e devolve a lista de CVE. Não ataca o alvo.",

@@ -13,6 +13,13 @@ Duas filosofias de utilização, ambas pedidas explicitamente:
 As opções de simulação de ataque (MAC/IP falsificados, decoys, fragmentação de pacotes) ficam disponíveis
 para exercícios de red/blue team (testar o próprio IDS/IPS), mas só funcionam com o nmap e com privilégios
 de administrador/root; sem isso são ignoradas e reportadas como aviso, nunca falham a análise toda.
+
+Fases da Etapa 3 do trabalho (aulas 04 a 06), todas pelo nmap:
+  - descoberta de hosts numa rede (``scan_type="ping"`` com uma rede 10.1.1.0/24 ou um intervalo 10.1.1.1-50);
+  - técnicas de varrimento dos slides: connect (-sT), SYN (-sS), UDP (-sU), NULL/FIN/Xmas (-sN/-sF/-sX),
+    ACK (-sA, para mapear a firewall) e IDLE (-sI com um zombie), mais versões (-sV), SO (-O) e traceroute;
+  - enumeração por serviço com scripts NSE (ver ``engine.enumeration``) e vulnerabilidades com os scripts
+    da categoria "vuln" e o vulners (ver ``SCRIPT_SETS``).
 """
 from __future__ import annotations
 
@@ -29,9 +36,12 @@ from typing import Any
 
 from .. import cmdlog
 from ..config import PortScanOptions
+from .enumeration import ALL_ENUM_SCRIPTS, ENUM_TCP_PORTS, ENUM_UDP_PORTS
 from .net import resolve_ips
 
 MAX_TARGETS_HARD = 64             # limite absoluto, mesmo que o utilizador peça mais
+DISCOVERY_MAX_HOSTS = 1024
+SCRIPT_OUTPUT_MAX = 6000          # caracteres guardados do output de cada script NSE (enumeração pode ser longa)        # descoberta de hosts (-sn): no máximo uma rede /22 de uma vez
 MAX_PORTS_CUSTOM = 20000          # limite de portas numa lista personalizada
 FALLBACK_MAX_PORTS = 12000        # limite de portas no scanner interno (sem nmap) por alvo
 DEFAULT_CONNECT_TIMEOUT = 1.2     # segundos, por porta, no scanner interno
@@ -145,6 +155,10 @@ PORT_PRESETS: dict[str, dict[str, Any]] = {
              "description": "Muito mais lento e visível; pode disparar alarmes. Só com autorização clara para isso."},
     "udp-comuns": {"label": "UDP comuns", "ports": sorted(set(_UDP_COMMON_PORTS)), "protocol": "udp",
                    "description": "DNS, DHCP, NTP, SNMP, IKE/IPsec e outros serviços UDP habituais."},
+    "enumeracao": {"label": "Serviços para enumeração (TCP e UDP)", "ports": ENUM_TCP_PORTS, "udp_ports": ENUM_UDP_PORTS,
+                   "description": "As portas dos serviços da aula de enumeração: FTP, SSH, Telnet, SMTP, DNS, HTTP(S), "
+                                  "RPC, NetBIOS/SMB, LDAP, bases de dados, RDP, VNC, e em UDP DNS, NetBIOS, SNMP, IKE e "
+                                  "SIP (o UDP precisa de administrador/root)."},
     "personalizado": {"label": "Personalizado", "ports": None,
                       "description": "Define a sua própria lista de portas (ex.: 22,80,443,8000-8100)."},
 }
@@ -174,11 +188,54 @@ SCRIPT_SETS = {
     # conhecidos. Não manda nada de novo ao alvo (a consulta é feita ao vulners.com), por isso é "safe".
     "vulners": "vulners",
     "vulners-basico": "vulners,banner,http-title,http-server-header,ssl-cert",
+    # -sC dos slides ("default") e o banner grabbing ativo.
+    "padrao": "default,banner",
+    # Enumeração por serviço (aula 05): os scripts de engine.enumeration, sem força bruta.
+    "enumeracao": ",".join(["banner"] + [s for s in ALL_ENUM_SCRIPTS if s != "banner"]),
+    # Vulnerabilidades confirmadas pelos scripts NSE (aula 06) que não atacam o alvo.
+    "vuln-seguro": "vulners,(vuln and safe)",
+    # Toda a categoria "vuln": inclui scripts intrusivos (podem tentar explorar). Só num laboratório autorizado.
+    "vuln-todos": "vulners,vuln",
+    # Etapa 3 completa: default + banners + enumeração + vulnerabilidades (vulners e vuln seguros).
+    "auditoria": ",".join(["default", "banner", "vulners", "(vuln and safe)"]
+                          + [s for s in ALL_ENUM_SCRIPTS if s != "banner"]),
 }
+SCRIPT_LABELS = {
+    "none": "Nenhum script",
+    "basico": "Básicos: banner, título e servidor HTTP, certificado",
+    "padrao": "Por omissão do nmap (-sC) e banners",
+    "seguro": "Categoria 'safe' do nmap",
+    "enumeracao": "Enumeração dos serviços (SMB, NetBIOS, SNMP, LDAP, SMTP, FTP, DNS, HTTP, SSH, RDP...)",
+    "vuln-seguro": "Vulnerabilidades: vulners e scripts 'vuln' seguros",
+    "vuln-todos": "Vulnerabilidades: toda a categoria 'vuln' (intrusiva; só em laboratório)",
+    "vulners": "Vulnerabilidades conhecidas (CVE e exploits) com o vulners",
+    "vulners-basico": "Vulners + básicos",
+    "auditoria": "Etapa 3 completa: -sC, banners, enumeração e vulnerabilidades",
+}
+LONG_SCRIPT_SETS = ("padrao", "enumeracao", "vuln-seguro", "vuln-todos", "auditoria")
+SCRIPT_TIMEOUT = "120s"
+VULN_TODOS_WARNING = ("A categoria 'vuln' completa inclui scripts intrusivos, que tentam explorar a falha para a confirmar "
+                      "e podem deixar o serviço instável. Use-a só na máquina de laboratório autorizada.")
+# Técnicas de varrimento (aula 04): flag do nmap e explicação curta para os relatórios e a interface.
+SCAN_TYPES: dict[str, tuple[str, str]] = {
+    "auto": ("", "o nmap escolhe: SYN com administrador/root, senão ligação completa"),
+    "connect": ("-sT", "TCP connect / full open: completa o 3-way handshake e termina com RST"),
+    "syn": ("-sS", "stealth / half-open: envia SYN e corta com RST antes de completar a ligação"),
+    "udp": ("-sU", "UDP: sem handshake; porta fechada responde ICMP port unreachable"),
+    "null": ("-sN", "inverse TCP flag: pacote sem flags; sem resposta = aberta|filtrada, RST = fechada"),
+    "fin": ("-sF", "inverse TCP flag: só a flag FIN"),
+    "xmas": ("-sX", "Xmas: flags FIN, URG e PSH (funciona sobretudo contra sistemas UNIX)"),
+    "ack": ("-sA", "ACK: não diz se está aberta, mas mostra que portas a firewall filtra (stateful)"),
+    "idle": ("-sI", "IDLE / IP header: usa o IPID de um zombie pouco usado; a origem real nunca contacta o alvo"),
+    "ping": ("-sn", "descoberta de hosts (ping sweep): ICMP echo/timestamp e sondas TCP, sem varrer portas"),
+}
+# Sondas da descoberta de hosts: ICMP echo (-PE) e timestamp (-PP), SYN e ACK a portas comuns.
+DISCOVERY_PROBES = ["-PE", "-PP", "-PS21,22,23,25,80,135,139,443,445,3389", "-PA80,443"]
 # Scripts que só funcionam com a deteção de versões (-sV) ligada.
 _NEEDS_VERSION = ("vulners",)
 # Opções que precisam de criar pacotes em bruto: só funcionam com o nmap e privilégios elevados.
-RAW_PACKET_FEATURES = ("scan_type=syn", "os_detection", "spoof_mac", "spoof_ip", "decoys", "fragment_packets")
+RAW_PACKET_FEATURES = ("scan_type=syn", "scan_type=null", "scan_type=fin", "scan_type=xmas", "scan_type=ack",
+                       "scan_type=idle", "os_detection", "traceroute", "spoof_mac", "spoof_ip", "decoys", "fragment_packets")
 
 # Portas cuja exposição à Internet é por si só um achado de segurança (gravidade alta/média).
 RISKY_PORTS: dict[int, tuple[str, str]] = {
@@ -268,13 +325,57 @@ def split_by_family(targets: list[str]) -> list[tuple[list[str], bool]]:
     return [(group, is_v6) for group, is_v6 in ((v4, False), (v6, True)) if group]
 
 
-async def normalize_targets(raw: list[str], max_targets: int) -> tuple[list[str], list[str]]:
-    """Aceita IPs e nomes (resolve-os); devolve (ips únicos, avisos). Nunca lança por um alvo inválido."""
+_RANGE_RE = re.compile(r"^(\d{1,3}\.\d{1,3}\.\d{1,3}\.)(\d{1,3})-(?:(\d{1,3}\.\d{1,3}\.\d{1,3}\.)?(\d{1,3}))$")
+
+
+def expand_target(item: str, limit: int = DISCOVERY_MAX_HOSTS) -> list[str] | None:
+    """Rede (10.1.1.0/24) ou intervalo (10.1.1.1-50 ou 10.1.1.1-10.1.1.50) -> lista de IPs.
+
+    Devolve None se o texto não for nem rede nem intervalo (é um IP ou um nome). Lança PortScanError se a rede
+    passar do limite. Numa rede, ficam de fora o endereço de rede e o de broadcast (como no nmap -sn).
+    """
+    item = item.strip()
+    if "/" in item:
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            return None
+        if net.num_addresses > limit + 2:
+            raise PortScanError(f"A rede {item} tem {net.num_addresses} endereços; o máximo é {limit} (uma /22 em IPv4).")
+        hosts = list(net.hosts()) if net.num_addresses > 2 else list(net)
+        return [str(h) for h in hosts]
+    m = _RANGE_RE.match(item)
+    if not m:
+        return None
+    prefix, start, prefix2, end = m.group(1), int(m.group(2)), m.group(3), int(m.group(4))
+    if prefix2 and prefix2 != prefix:
+        raise PortScanError(f"Intervalo {item}: só são aceites intervalos dentro da mesma rede /24.")
+    if not (0 <= start <= end <= 255):
+        raise PortScanError(f"Intervalo inválido: {item}.")
+    return [f"{prefix}{i}" for i in range(start, end + 1)]
+
+
+async def normalize_targets(raw: list[str], max_targets: int, discovery: bool = False) -> tuple[list[str], list[str]]:
+    """Aceita IPs, nomes (resolve-os), redes e intervalos; devolve (ips únicos, avisos).
+
+    Com ``discovery`` (descoberta de hosts, -sn) o limite é DISCOVERY_MAX_HOSTS; num varrimento de portas continua
+    a ser ``max_targets``. Nunca lança por um nome que não resolve.
+    """
     ips: list[str] = []
     warnings: list[str] = []
     for item in raw:
         item = item.strip()
         if not item:
+            continue
+        expanded = expand_target(item)
+        if expanded is not None:
+            if not discovery:
+                warnings.append(f"{item} é uma rede/intervalo ({len(expanded)} endereços): num varrimento de portas "
+                                f"ficam só os primeiros {max_targets}. Faça primeiro a descoberta de hosts (ping) e "
+                                "varra só os que estão ativos.")
+            for ip in expanded:
+                if ip not in ips:
+                    ips.append(ip)
             continue
         if _is_ip(item):
             if item not in ips:
@@ -288,6 +389,11 @@ async def normalize_targets(raw: list[str], max_targets: int) -> tuple[list[str]
         chosen = next((ip for ip in found if _ip_version(ip) == 4), found[0])
         if chosen not in ips:
             ips.append(chosen)
+    if discovery:
+        if len(ips) > DISCOVERY_MAX_HOSTS:
+            warnings.append(f"{len(ips)} endereços pedidos; limitado aos primeiros {DISCOVERY_MAX_HOSTS}.")
+            ips = ips[:DISCOVERY_MAX_HOSTS]
+        return ips, warnings
     if len(ips) > max_targets:
         warnings.append(f"{len(ips)} alvos pedidos; limitado aos primeiros {max_targets} por segurança.")
         ips = ips[:max_targets]
@@ -377,6 +483,10 @@ def build_nmap_args(options: PortScanOptions, targets: list[str], elevated: bool
 
     if options.scan_type == "ping":
         args.append("-sn")
+        args += DISCOVERY_PROBES
+        if not elevated:
+            warnings.append("Sem administrador/root o nmap não envia ICMP nem ARP: a descoberta usa só ligações TCP "
+                            "às portas comuns e pode não ver hosts que só respondem a ping.")
     else:
         resolved = resolve_ports(options.preset, options.custom_ports, options.protocol)
         warnings += resolved.warnings
@@ -387,6 +497,15 @@ def build_nmap_args(options: PortScanOptions, targets: list[str], elevated: bool
             args.append("-sT")
         elif options.scan_type == "udp":
             proto = "udp"
+        elif options.scan_type in ("null", "fin", "xmas", "ack"):
+            flag, _desc = SCAN_TYPES[options.scan_type]
+            args.append(flag if raw_ok(f"varrimento {options.scan_type.upper()} ({flag})") else "")
+        elif options.scan_type == "idle":
+            zombie = (options.idle_zombie or "").strip()
+            if not zombie or not _DECOY_RE.match(zombie.split(":")[0]):
+                warnings.append("Varrimento IDLE sem zombie válido (IP de um anfitrião pouco usado): foi ignorado.")
+            elif raw_ok("varrimento IDLE (-sI)"):
+                args += ["-sI", zombie]
         # "auto": sem flag -s*, o nmap escolhe (SYN se root/admin, senão connect) — é o "nmap básico".
         if proto == "udp" or options.scan_type == "udp":
             args.append("-sU")
@@ -420,8 +539,17 @@ def build_nmap_args(options: PortScanOptions, targets: list[str], elevated: bool
         if options.os_detection:
             if raw_ok("deteção de SO (-O)"):
                 args.append("-O")
+        if options.traceroute:
+            if raw_ok("traceroute (--traceroute)"):
+                args.append("--traceroute")
+        if options.scripts == "vuln-todos":
+            warnings.append(VULN_TODOS_WARNING)
         if script:
             args.append(f"--script={script}")
+            if options.scripts in LONG_SCRIPT_SETS:
+                # Alguns scripts (http-slowloris-check, http-enum, smb-*) podem demorar muito num serviço lento:
+                # cada script desiste ao fim deste tempo e o resto do varrimento continua.
+                args += ["--script-timeout", SCRIPT_TIMEOUT]
         if options.source_port:
             args += ["--source-port", str(options.source_port)]
         if options.spoof_mac and options.spoof_mac != "none":
@@ -494,7 +622,7 @@ def _parse_nmap_xml(path: Path) -> dict[str, Any]:
             if state is None:
                 continue
             svc = p.find("service")
-            scripts = [{"id": s.get("id"), "output": (s.get("output") or "")[:500]} for s in p.findall("script")]
+            scripts = [{"id": s.get("id"), "output": (s.get("output") or "")[:SCRIPT_OUTPUT_MAX]} for s in p.findall("script")]
             vulners = _parse_vulners_script(p.find("script[@id='vulners']"))
             ports.append({
                 "port": int(p.get("portid")), "protocol": p.get("protocol"), "state": state.get("state"),
@@ -509,8 +637,17 @@ def _parse_nmap_xml(path: Path) -> dict[str, Any]:
             })
         os_guesses = [{"name": m.get("name"), "accuracy": m.get("accuracy")}
                       for m in h.findall("os/osmatch")][:3]
+        vendor = next((a.get("vendor") for a in h.findall("address") if a.get("addrtype") == "mac" and a.get("vendor")), None)
+        host_scripts = [{"id": s.get("id"), "output": (s.get("output") or "")[:SCRIPT_OUTPUT_MAX]}
+                        for s in h.findall("hostscript/script")]
+        trace = [{"ttl": hop.get("ttl"), "ip": hop.get("ipaddr"), "host": hop.get("host"), "rtt": hop.get("rtt")}
+                 for hop in h.findall("trace/hop")]
+        hostnames = [n.get("name") for n in h.findall("hostnames/hostname") if n.get("name")]
         hosts.append({"ip": addr, "mac": mac, "status": status.get("state") if status is not None else "unknown",
-                      "ports": sorted(ports, key=lambda x: (x["protocol"], x["port"])), "os_guesses": os_guesses})
+                      "reason": status.get("reason") if status is not None else None,
+                      "ports": sorted(ports, key=lambda x: (x["protocol"], x["port"])), "os_guesses": os_guesses,
+                      **({"vendor": vendor} if vendor else {}), **({"hostnames": hostnames} if hostnames else {}),
+                      **({"host_scripts": host_scripts} if host_scripts else {}), **({"trace": trace} if trace else {})})
     return {"hosts": hosts}
 
 
@@ -565,7 +702,15 @@ def describe_nmap(args: list[str], targets: list[str]) -> str:
     delay = args[args.index("--scan-delay") + 1] if "--scan-delay" in args else None
     pace = (f"modo conservador (perfil {timing}, {delay} entre sondas, uma de cada vez)" if delay else
             f"perfil de tempo {timing}" + (" (rajada: sondas de seguida)" if timing in ("T4", "T5") else ""))
-    out = [f"Varrimento de portas {proto} com o nmap a {', '.join(targets)}: testou {ports}, em {pace}."]
+    shown = ", ".join(targets) if len(targets) <= 8 else f"{', '.join(targets[:8])} e mais {len(targets) - 8} endereços"
+    if "-sn" in args:
+        return (f"Descoberta de hosts (ping sweep) com o nmap a {shown}: ICMP echo e timestamp e sondas TCP SYN/ACK a "
+                f"portas comuns, sem varrer portas, em {pace}. Lista os anfitriões que responderam (\"up\").")
+    out = [f"Varrimento de portas {proto} com o nmap a {shown}: testou {ports}, em {pace}."]
+    technique = next((f"{flag}: {desc}" for key, (flag, desc) in SCAN_TYPES.items() if flag and flag in args
+                      and flag not in ("-sU", "-sn")), None)
+    if technique:
+        out.append(f"Técnica {technique}.")
     extras = []
     if "-sV" in args:
         extras.append("identificou produto e versão dos serviços abertos (-sV)")
@@ -573,6 +718,14 @@ def describe_nmap(args: list[str], targets: list[str]) -> str:
         extras.append("o script vulners procurou CVE e exploits conhecidos dessas versões (sem atacar o alvo)")
     if "-O" in args:
         extras.append("tentou identificar o sistema operativo (-O)")
+    if "--traceroute" in args:
+        extras.append("registou o caminho de rede até ao alvo (--traceroute)")
+    script_arg = next((a for a in args if a.startswith("--script=")), "")
+    if "smb-enum-shares" in script_arg:
+        extras.append("enumerou os serviços encontrados com scripts NSE (SMB/NetBIOS, SNMP, LDAP, SMTP, FTP, DNS, HTTP, "
+                      "SSH, RDP, bases de dados, NFS)")
+    if "vuln" in script_arg.replace("vulners", ""):
+        extras.append("correu os scripts NSE da categoria 'vuln' para confirmar vulnerabilidades")
     if extras:
         out.append("Também " + "; ".join(extras) + ".")
     return " ".join(out)
@@ -644,6 +797,9 @@ def _merge_hosts(a: list[dict[str, Any]], b: list[dict[str, Any]]) -> list[dict[
         seen = {(p["protocol"], p["port"]) for p in cur["ports"]}
         cur["ports"] = cur["ports"] + [p for p in h["ports"] if (p["protocol"], p["port"]) not in seen]
         cur["os_guesses"] = cur["os_guesses"] or h["os_guesses"]
+        for key in ("host_scripts", "trace", "vendor", "hostnames", "mac"):
+            if h.get(key) and not cur.get(key):
+                cur[key] = h[key]
     return list(by_ip.values())
 
 
@@ -652,7 +808,9 @@ async def run_nmap(options: PortScanOptions, targets: list[str], timeout: float 
     if not path:
         raise PortScanError("O nmap não está instalado nesta máquina.")
     elevated = is_elevated()
-    want_udp = options.protocol == "ambos" or options.preset == "udp-comuns" or options.scan_type == "udp"
+    preset_udp = (PORT_PRESETS.get(options.preset) or {}).get("udp_ports")
+    want_udp = (options.protocol == "ambos" or options.preset == "udp-comuns" or options.scan_type == "udp"
+                or (bool(preset_udp) and options.protocol != "tcp" and options.scan_type != "ping"))
     want_tcp = options.protocol != "udp" or options.scan_type != "udp"
     chosen: list[str] = []
     if want_tcp and options.scan_type != "udp":
@@ -673,6 +831,10 @@ async def run_nmap(options: PortScanOptions, targets: list[str], timeout: float 
     for group, is_v6 in groups:
         for proto in chosen:
             sub_options = options
+            if proto == "udp" and not elevated and len(chosen) > 1:
+                # O -sU precisa de pacotes em bruto: sem admin/root o nmap recusa e estragava o TCP que já correu.
+                warnings.append("Sem administrador/root não é possível varrer UDP (-sU): só foram analisadas as portas TCP.")
+                continue
             if proto == "udp" and options.preset != "udp-comuns" and options.protocol != "udp":
                 sub_options = _udp_variant(options)
             built = build_nmap_args(sub_options, group, elevated)
@@ -703,8 +865,12 @@ async def run_nmap(options: PortScanOptions, targets: list[str], timeout: float 
 
 def _udp_variant(options: PortScanOptions) -> PortScanOptions:
     data = asdict(options)
+    udp_ports = (PORT_PRESETS.get(options.preset) or {}).get("udp_ports")
     data.update(scan_type="udp", preset="udp-comuns" if options.preset == "personalizado" else options.preset,
-                service_version=False, os_detection=False)
+                service_version=False, os_detection=False, traceroute=False)
+    if udp_ports:   # preset com lista UDP própria (enumeração): mantém -sV para as versões do SNMP, DNS, IKE...
+        data.update(preset="personalizado", custom_ports=",".join(map(str, udp_ports)),
+                    service_version=options.service_version)
     return PortScanOptions(**data)
 
 
@@ -813,7 +979,8 @@ async def scan_ips(raw_targets: list[str], options: PortScanOptions, timeout: fl
                    progress=None) -> dict[str, Any]:
     """Resolve os alvos e corre o varrimento (nmap, ou o scanner interno se não houver nmap)."""
     requested = list(options.extra_ips) + [t for t in raw_targets if t not in options.exclude_ips]
-    targets, target_warnings = await normalize_targets(requested, options.max_targets)
+    discovery = options.scan_type == "ping"
+    targets, target_warnings = await normalize_targets(requested, options.max_targets, discovery=discovery)
     targets = [t for t in targets if t not in options.exclude_ips]
     ip_file = cmdlog.write("ip-discovery", "resolucao-alvos", ",".join(targets) or "sem-alvos", None,
                            "Pedidos: " + ", ".join(requested) + "\nA analisar: " + (", ".join(targets) or "nenhum")
@@ -838,6 +1005,21 @@ async def scan_ips(raw_targets: list[str], options: PortScanOptions, timeout: fl
         else:
             result = await run_connect_scan(options, targets, timeout, progress)
     result["warnings"] = target_warnings + result["warnings"]
+    if discovery:
+        up = [h["ip"] for h in result.get("hosts", []) if h.get("status") == "up"]
+        result["discovery"] = {"requested": requested, "addresses": len(targets), "hosts_up": up}
+        up_file = cmdlog.write("host-discovery", "hosts-ativos", requested[0] if requested else "rede", None,
+                               "\n".join(up) or "(nenhum anfitrião respondeu)", {},
+                               description=f"Lista dos anfitriões ativos (um por linha), {len(up)} de {len(targets)} "
+                                           "endereços testados. Use-a como alvo do varrimento de portas (nmap -iL).")
+        if up_file:
+            result.setdefault("output_files", []).append(up_file)
+    else:
+        from . import enumeration
+        enumeration.inject_cves(result)
+        enum = enumeration.analyze(result)
+        if enum:
+            result["enumeration"] = enum
     if options.vuln_lookup and any(p.get("vulners") for h in result.get("hosts", []) for p in h.get("ports", [])):
         from . import vuln_intel
         try:
@@ -866,7 +1048,8 @@ def risky_findings(scan: dict[str, Any]) -> list[dict[str, str]]:
                 continue
             risk = RISKY_PORTS.get(p["port"])
             label, sev = risk if risk else (p.get("service") or f"porta {p['port']}", "baixa")
-            extra = f" ({p['product']} {p['version']})" if p.get("product") else ""
+            prod = " ".join(x for x in (p.get("product"), p.get("version")) if x)
+            extra = f" ({prod})" if prod else ""
             out.append({"severity": sev, "ip": h["ip"], "port": p["port"], "protocol": p["protocol"],
                        "text": f"{h['ip']}: porta {p['port']}/{p['protocol']} aberta — {label}{extra}."})
     return out

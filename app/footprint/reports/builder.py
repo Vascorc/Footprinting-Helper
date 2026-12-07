@@ -47,7 +47,7 @@ def CODE(label: str, lines: list[str]) -> Block: return {"t": "code", "label": l
 
 # O nível detalhado gera dois relatórios: possíveis falhas e configurações corretas (opção "part").
 REPORT_PARTS = {"falhas": ("Possíveis falhas", "falhas"),
-                "configuracoes": ("Configurações corretas", "configuracoes-corretas")}
+                "configuracoes": ("Configurações corretas e dados obtidos", "configuracoes-corretas")}
 
 
 def level_of(options: dict[str, Any] | None) -> str:
@@ -62,11 +62,13 @@ def part_of(options: dict[str, Any] | None) -> str:
     return "configuracoes" if v.startswith("config") else "falhas"
 
 
-def report_title(level: str, part: str = "") -> str:
+def report_title(level: str, part: str = "", kind: str = "") -> str:
+    if kind == "ip":
+        return "Relatório de análise de IP: scanning, enumeração e vulnerabilidades"
     if level == "simplificado":
         return "Relatório de exposição: resumo para a direção e os RH"
     if part == "configuracoes":
-        return "Relatório detalhado: configurações corretas (equipa de TI)"
+        return "Relatório detalhado: configurações corretas e dados obtidos (equipa de TI)"
     return "Relatório detalhado: possíveis falhas (equipa de TI)"
 
 
@@ -492,6 +494,12 @@ def _target_blocks(t: dict[str, Any], sections: list[str], min_sev: str, extra_i
             b.append(P("Comando(s) usado(s): " + " ; ".join(" ".join(map(str, cmd)) for cmd in ports["commands"])))
     if ("vulns" in sections or "ports" in sections) and ports.get("vulns"):
         b.extend(_vuln_blocks(ports["vulns"]))
+    enum = ports.get("enumeration") or {}
+    if "ports" in sections and enum.get("findings"):
+        b.append(H("Enumeração dos serviços e vulnerabilidades confirmadas (nmap NSE)", 3))
+        b.append(T(["Gravidade", "Onde", "Achado", "Como corrigir"],
+                   [[{"sev": f["severity"]}, f"{f['ip']}:{f['port']}", f["text"], f.get("fix", "")]
+                    for f in enum["findings"]]))
 
     act = t.get("active") or {}
     if "active" in sections and act:
@@ -509,6 +517,9 @@ def _target_blocks(t: dict[str, Any], sections: list[str], min_sev: str, extra_i
 
 
 def build_blocks(result: dict[str, Any], options: dict[str, Any]) -> list[Block]:
+    if options.get("kind") == "ip":           # relatório da análise de IP (Etapa 3): ver reports/ip_report.py
+        from .ip_report import build_ip_blocks
+        return build_ip_blocks(result)
     if level_of(options) == "simplificado":
         return build_simple_blocks(result, options)
     if part_of(options) == "configuracoes":
@@ -606,7 +617,7 @@ def _date(result: dict[str, Any]) -> str:
 
 def render_html(result: dict[str, Any], options: dict[str, Any], organization: str = "", css: str = "") -> str:
     level = level_of(options)
-    title = report_title(level, part_of(options))
+    title = report_title(level, part_of(options), options.get("kind", ""))
     simple = level == "simplificado"
     meta = (f"{html.escape(organization)}{' · ' if organization else ''}{html.escape(_date(result))}" if simple else
             f"{html.escape(organization)}{' · ' if organization else ''}Análise {html.escape(result.get('scan_id', ''))} · "
@@ -631,7 +642,7 @@ def _cell_md(v: Any) -> str:
 def render_markdown(result: dict[str, Any], options: dict[str, Any], organization: str = "") -> str:
     level = level_of(options)
     when = _date(result) if level == "simplificado" else f"Análise {result.get('scan_id')} · {result.get('started_at')}"
-    out = [f"# {report_title(level, part_of(options))}", "",
+    out = [f"# {report_title(level, part_of(options), options.get('kind', ''))}", "",
            f"{organization + ' · ' if organization else ''}{when}", "",
            "Alvos: " + ", ".join(t.get("target", "") for t in result.get("targets", [])), ""]
     for blk in build_blocks(result, options):
@@ -702,7 +713,8 @@ def render_pdf(result: dict[str, Any], options: dict[str, Any], path: Path, orga
     level = level_of(options)
     simple = level == "simplificado"
     part = part_of(options)
-    title = report_title(level, part)
+    kind = options.get("kind", "")
+    title = report_title(level, part, kind)
 
     def footer(canvas, doc):
         canvas.saveState()
@@ -715,12 +727,16 @@ def render_pdf(result: dict[str, Any], options: dict[str, Any], path: Path, orga
     name, audience, _ = REPORT_LEVELS[level]
     story: list[Any] = [Spacer(1, 40 * mm if simple else 60 * mm),
                         Paragraph("Relatório de exposição" if simple else
-                                  "Relatório de footprinting<br/>" + ("Configurações corretas" if part == "configuracoes"
+                                  "Relatório de análise de IP<br/>Scanning, enumeração e vulnerabilidades" if kind == "ip" else
+                                  "Relatório de footprinting<br/>" + ("Configurações corretas e dados obtidos" if part == "configuracoes"
                                                                       else "Possíveis falhas"),
                                   ParagraphStyle("t", parent=base["Title"], fontSize=28, leading=34)),
-                        Paragraph(f"{name}, {audience}: " + ("o que qualquer pessoa consegue saber sobre a organização a "
+                        Paragraph("Etapa 3 do teste de intrusão: descoberta de hosts, scanning, enumeração, "
+                                  "identificação e análise de vulnerabilidades e mitigação" if kind == "ip" else
+                                  f"{name}, {audience}: " + ("o que qualquer pessoa consegue saber sobre a organização a "
                                                               "partir da Internet e o que fazer" if simple else
-                                                              "configurações corretas: o que foi analisado e está bem, "
+                                                              "configurações corretas e dados obtidos: os domínios, IPs, "
+                                                              "contactos e tecnologias descobertos e o que está bem, "
                                                               "com o comando e o output que o comprovam"
                                                               if part == "configuracoes" else
                                                               "possíveis falhas: o que é possível descobrir a partir "

@@ -10,7 +10,8 @@ from pathlib import Path
 from . import __version__, storage
 from .config import MODULES, PortScanOptions, REPORT_LEVELS, REPORT_SECTIONS, report_level
 
-COMMANDS = {"gui", "web", "daemon", "schedule", "history", "report", "flows", "email", "lab", "ports"}
+COMMANDS = {"gui", "web", "daemon", "schedule", "history", "report", "flows", "email", "lab", "ports", "import-vulns",
+            "ip-report"}
 COLORS = {"alta": "\033[91m", "media": "\033[93m", "baixa": "\033[92m", "dim": "\033[2m", "bold": "\033[1m", "end": "\033[0m"}
 SEV_UP = {"alta": "ALTA", "media": "MÉDIA", "baixa": "BAIXA"}
 NOTICE = ("Use esta ferramenta apenas em sistemas da sua organização ou para os quais tem autorização escrita.")
@@ -41,6 +42,10 @@ outros comandos:
   footprint history | report ID [--nivel N] | flows   análises guardadas, relatórios e fluxos
   footprint email mensagem.eml                  analisar cabeçalhos de um e-mail
   footprint ports IP [IP...]                    análise de IP: varrimento de portas (ver 'footprint ports -h')
+  footprint ports 10.1.1.0/24 --scan-type ping  descoberta de hosts numa rede (ping sweep)
+  footprint ports IP --etapa3 --report          scanning, enumeração e vulnerabilidades + relatório PDF
+  footprint import-vulns scan.nessus [--into ID] importar resultados do Nessus ou do OpenVAS (XML)
+  footprint ip-report ID                        relatório PDF de uma análise de IP guardada
   footprint lab                                 site de laboratório para testar
   (use 'footprint COMANDO -h' para a ajuda de cada um)""")
     p.add_argument("targets", nargs="*", metavar="alvo", help="domínio ou URL (um ou mais)")
@@ -371,7 +376,7 @@ def cmd_email(argv: list[str]) -> int:
 
 
 def ports_parser() -> argparse.ArgumentParser:
-    from .engine.port_scan import PORT_PRESETS
+    from .engine.port_scan import PORT_PRESETS, SCRIPT_LABELS, SCRIPT_SETS, SCAN_TYPES
     p = argparse.ArgumentParser(
         prog="footprint ports", formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Análise de IP: varrimento de portas (nmap, com um scanner interno como alternativa).\n" + PORTS_NOTICE,
@@ -381,7 +386,11 @@ def ports_parser() -> argparse.ArgumentParser:
   footprint ports 192.0.2.10 --preset todas -y    todas as portas, autorização já confirmada
   footprint ports --from-result 20260101-120000   usa os IPs encontrados nessa análise guardada
   footprint ports 192.0.2.10 --dry-run            só mostra o comando, não executa nada
-presets de portas: """ + ", ".join(PORT_PRESETS))
+  footprint ports 10.1.1.0/24 --scan-type ping    descoberta de hosts (nmap -sn -PE) numa rede ou intervalo
+  footprint ports 10.1.1.15 --etapa3 --report     Etapa 3: SYN, versões, SO, traceroute, enumeração e vulnerabilidades
+  footprint ports 10.1.1.15 --scan-type xmas      outras técnicas: null, fin, xmas, ack, idle (--zombie IP)
+presets de portas: """ + ", ".join(PORT_PRESETS) + """
+scripts: """ + "; ".join(f"{k} = {v}" for k, v in SCRIPT_LABELS.items()))
     p.add_argument("ips", nargs="*", help="IPs ou nomes a analisar")
     p.add_argument("--from-result", metavar="ID", help="usa os IPs de uma análise guardada (ver 'footprint history')")
     g = p.add_argument_group("portas e modo")
@@ -392,8 +401,9 @@ presets de portas: """ + ", ".join(PORT_PRESETS))
     g.add_argument("--preset", choices=list(PORT_PRESETS), help="conjunto de portas; por omissão depende do --mode")
     g.add_argument("--ports", dest="custom_ports", metavar="LISTA", help="lista própria, ex.: 22,80,8000-8100")
     g.add_argument("--protocol", choices=["tcp", "udp", "ambos"], default="tcp")
-    g.add_argument("--scan-type", choices=["auto", "connect", "syn", "udp", "ping"], default="auto",
-                   help="auto: o nmap escolhe (SYN se admin/root, senão connect). ping: só vê se o alvo responde.")
+    g.add_argument("--scan-type", choices=list(SCAN_TYPES), default="auto",
+                   help="; ".join(f"{k}: {v[1]}" for k, v in SCAN_TYPES.items()))
+    g.add_argument("--zombie", metavar="IP", help="anfitrião zombie para --scan-type idle (nmap -sI)")
     g.add_argument("--timing", metavar="T0-T5", help="perfil de tempo do nmap; por omissão segue o --mode")
     g.add_argument("--scan-delay", type=int, metavar="MS", help="intervalo mínimo entre sondas")
     g.add_argument("--max-rate", type=int, metavar="N", help="pacotes por segundo no máximo (só com nmap)")
@@ -403,9 +413,13 @@ presets de portas: """ + ", ".join(PORT_PRESETS))
     d = p.add_argument_group("deteção")
     d.add_argument("--no-service-version", action="store_true", help="não identificar a versão dos serviços")
     d.add_argument("--os-detection", action="store_true", help="tentar identificar o SO (precisa de admin/root)")
-    d.add_argument("--scripts", choices=["none", "basico", "seguro", "vulners", "vulners-basico"], default="vulners",
-                   help="scripts NSE do nmap: nenhum, um conjunto básico, a categoria 'safe', ou 'vulners' "
-                        "(CVE e exploits públicos conhecidos para as versões detetadas, priorizados com EPSS/KEV/NVD)")
+    d.add_argument("--traceroute", action="store_true", help="caminho de rede até ao alvo (precisa de admin/root)")
+    d.add_argument("--scripts", choices=list(SCRIPT_SETS), default="vulners",
+                   help="scripts NSE do nmap (ver a lista no fim); por omissão 'vulners' (CVE e exploits públicos "
+                        "conhecidos para as versões detetadas, priorizados com EPSS/KEV/NVD)")
+    d.add_argument("--etapa3", action="store_true",
+                   help="atalho para a Etapa 3: portas de enumeração (TCP e UDP), SYN, versões, SO, traceroute e "
+                        "scripts 'auditoria' (-sC, banners, enumeração, vulners e vuln seguros)")
     d.add_argument("--no-vuln-lookup", action="store_true",
                    help="não consultar EPSS/CISA KEV/NVD/cvedetails para priorizar os CVE do vulners")
     r = p.add_argument_group("simulação de rede para red/blue team (só com nmap e privilégios de administrador/root)")
@@ -424,6 +438,9 @@ presets de portas: """ + ", ".join(PORT_PRESETS))
     o.add_argument("--dry-run", action="store_true", help="só mostra o comando que seria executado")
     o.add_argument("--json", action="store_true")
     o.add_argument("--no-color", action="store_true")
+    o.add_argument("--report", nargs="?", const="pdf", metavar="FORMATOS",
+                   help="gera o relatório da análise de IP (por omissão PDF; ex.: pdf,html,md)")
+    o.add_argument("--out-dir", metavar="PASTA", help="pasta do relatório (por omissão a pasta de relatórios)")
     return p
 
 
@@ -451,6 +468,12 @@ def cmd_ports(argv: list[str]) -> int:
     if a.mode == "conservador":
         a.mode = "furtivo"   # identificador interno
     preset = a.preset or ("top1000" if a.mode == "rajada" else "conhecidas")
+    if a.etapa3:
+        preset = a.preset or "enumeracao"
+        a.protocol = "ambos" if a.protocol == "tcp" else a.protocol
+        a.scan_type = "syn" if a.scan_type == "auto" else a.scan_type
+        a.os_detection = a.traceroute = True
+        a.scripts = "auditoria" if a.scripts == "vulners" else a.scripts
     if a.custom_ports:
         preset = "personalizado"
     options = PortScanOptions(
@@ -458,7 +481,7 @@ def cmd_ports(argv: list[str]) -> int:
         scan_type=a.scan_type, timing_override=a.timing or "", scan_delay_ms=a.scan_delay or 0,
         max_rate=a.max_rate or 0, host_timeout=a.host_timeout or 0, randomize_hosts=not a.no_randomize_hosts,
         randomize_ports=not a.sequential_ports, service_version=not a.no_service_version,
-        os_detection=a.os_detection, scripts=a.scripts, vuln_lookup=not a.no_vuln_lookup, source_port=a.source_port or 0, spoof_mac=a.spoof_mac,
+        os_detection=a.os_detection, traceroute=a.traceroute, idle_zombie=a.zombie or "", scripts=a.scripts, vuln_lookup=not a.no_vuln_lookup, source_port=a.source_port or 0, spoof_mac=a.spoof_mac,
         decoys=a.decoys, fragment_packets=a.fragment, mtu=a.mtu or 0, spoof_ip=a.spoof_ip or "",
         interface=a.interface or "", exclude_ips=a.exclude, max_targets=a.max_targets)
 
@@ -494,8 +517,17 @@ def cmd_ports(argv: list[str]) -> int:
         print(json.dumps(record, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"\nMotor: {result['engine']}  ·  alvos: {', '.join(result['targets'])}")
-    for h in result["hosts"]:
+    print(f"\nMotor: {result['engine']}  ·  alvos: {', '.join(result['targets'][:20])}"
+          + (f" e mais {len(result['targets']) - 20}" if len(result["targets"]) > 20 else ""))
+    if result.get("discovery"):
+        up = result["discovery"]["hosts_up"]
+        print(c(f"\nDescoberta de hosts: {len(up)} ativo(s) em {result['discovery']['addresses']} endereços", "bold", color))
+        for h in result["hosts"]:
+            if h.get("status") == "up":
+                extra = " ".join(x for x in (h.get("mac"), f"({h['vendor']})" if h.get("vendor") else "",
+                                             ", ".join(h.get("hostnames", []))) if x)
+                print(f"  {h['ip']:<16} {extra}")
+    for h in ([] if result.get("discovery") else result["hosts"]):
         open_ports = sorted((p for p in h["ports"] if p["state"] == "open"), key=lambda x: x["port"])
         print(f"\n{h['ip']}  ({h['status']}){'  MAC ' + h['mac'] if h.get('mac') else ''}")
         if not open_ports:
@@ -507,6 +539,16 @@ def cmd_ports(argv: list[str]) -> int:
                    "media" if risky else "baixa", color))
         for g in h.get("os_guesses", []):
             print(f"  SO provável: {g['name']} ({g['accuracy']}%)")
+    enum = result.get("enumeration") or {}
+    for host in enum.get("hosts", []):
+        if host.get("identity"):
+            print(c(f"\nEnumeração de {host['ip']}: " + "; ".join(f"{k}: {v}" for k, v in host["identity"].items()),
+                    "bold", color))
+        print(c("  Protocolos enumerados: " + ", ".join(host["sections"]), "dim", color))
+    if enum.get("findings"):
+        print(c("\nAchados da enumeração e vulnerabilidades confirmadas (nmap NSE):", "bold", color))
+        for f in enum["findings"]:
+            print(c(f"  [{SEV_UP.get(f['severity'], f['severity'])}] {f['ip']}:{f['port']} {f['text']}", f["severity"], color))
     vr = result.get("vulns") or {}
     if vr.get("vulns") or vr.get("exploit_services"):
         print(f"\nVulnerabilidades (CVE) por prioridade — {len(vr.get('vulns', []))} candidatas:")
@@ -537,6 +579,64 @@ def cmd_ports(argv: list[str]) -> int:
     print(f"\nGuardado como {record['id']} (histórico próprio de varrimentos de portas).")
     for f in result.get("output_files", []):
         print(c(f"Output: {f}", "dim", color))
+    if a.report:
+        from .pipeline import ip_report
+        for fmt, path in ip_report(record, [x.strip() for x in a.report.split(",") if x.strip()], a.out_dir).items():
+            print(f"Relatório {fmt.upper()}: {path}")
+    return 0
+
+
+def cmd_import_vulns(argv: list[str]) -> int:
+    from .engine.port_scan import PortScanError
+    from .engine.scanner_import import ImportErrorFormat
+    from .pipeline import import_vuln_report, ip_report
+    p = argparse.ArgumentParser(prog="footprint import-vulns",
+                                description="Importa um relatório do Nessus (.nessus) ou do OpenVAS/GVM (XML) para a "
+                                            "análise de IP, junta-o (opcional) ao varrimento do nmap da mesma máquina e "
+                                            "prioriza os CVE (CVSS, EPSS, CISA KEV).")
+    p.add_argument("files", nargs="+", metavar="FICHEIRO")
+    p.add_argument("--into", metavar="ID", help="análise de IP onde juntar (ver o ID no fim de 'footprint ports')")
+    p.add_argument("--include-info", action="store_true", help="incluir os achados informativos (severidade 0/Log)")
+    p.add_argument("--no-vuln-lookup", action="store_true", help="não consultar EPSS/KEV/NVD")
+    p.add_argument("--report", nargs="?", const="pdf", metavar="FORMATOS", help="gera também o relatório (pdf,html,md)")
+    p.add_argument("--out-dir", metavar="PASTA")
+    a = p.parse_args(argv)
+    into = a.into
+    record = None
+    for f in a.files:
+        try:
+            record = asyncio.run(import_vuln_report(f, into, not a.no_vuln_lookup, a.include_info,
+                                                    progress=lambda m: print("  " + m, file=sys.stderr)))
+        except (ImportErrorFormat, PortScanError) as exc:
+            print(f"Erro em {f}: {exc}", file=sys.stderr)
+            return 1
+        into = record["id"]
+        imp = record["result"]["imports"][-1]
+        print(f"{f}: {imp['format']} com {len(imp['items'])} achado(s) -> análise de IP {record['id']}")
+    if record and a.report:
+        for fmt, path in ip_report(record, [x.strip() for x in a.report.split(",") if x.strip()], a.out_dir).items():
+            print(f"Relatório {fmt.upper()}: {path}")
+    return 0
+
+
+def cmd_ip_report(argv: list[str]) -> int:
+    from .pipeline import ip_report
+    p = argparse.ArgumentParser(prog="footprint ip-report", description="Relatório de uma análise de IP guardada "
+                                "(Etapa 3: descoberta, scanning, enumeração, vulnerabilidades e mitigação).")
+    p.add_argument("id", nargs="?", help="ID da análise de IP (sem ID, lista as guardadas)")
+    p.add_argument("--formats", default="pdf", help="pdf,html,md,json")
+    p.add_argument("--out-dir", metavar="PASTA")
+    a = p.parse_args(argv)
+    if not a.id:
+        for r in storage.list_portscans()[:30]:
+            print(f"{r.get('id')}  {r.get('started_at', '')}  {', '.join(r.get('targets', [])[:6])}")
+        return 0
+    record = storage.load_portscan(a.id)
+    if not record:
+        print(f"Análise de IP '{a.id}' não encontrada.", file=sys.stderr)
+        return 1
+    for fmt, path in ip_report(record, [x.strip() for x in a.formats.split(",") if x.strip()], a.out_dir).items():
+        print(f"Relatório {fmt.upper()}: {path}")
     return 0
 
 
@@ -557,7 +657,7 @@ def cmd_lab(argv: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] in COMMANDS:
-        return globals()[f"cmd_{argv[0]}"](argv[1:])
+        return globals()[f"cmd_{argv[0].replace('-', '_')}"](argv[1:])
     return cmd_scan(argv)
 
 

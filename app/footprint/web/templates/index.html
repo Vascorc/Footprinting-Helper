@@ -592,7 +592,7 @@ async function openResult(id) {
   // "detalhado" = possíveis falhas; "detalhado:configuracoes" = configurações corretas (o 2.º relatório do detalhado).
   const q = (fmt, dl) => { const [nv, pt] = ($("res-level") ? $("res-level").value : lvl).split(":");
     return `${base}${fmt}?nivel=${encodeURIComponent(nv)}${pt ? "&parte=" + encodeURIComponent(pt) : ""}${dl ? "&download=1" : ""}`; };
-  const levelOpts = [["detalhado", "Detalhado: possíveis falhas"], ["detalhado:configuracoes", "Detalhado: configurações corretas"],
+  const levelOpts = [["detalhado", "Detalhado: possíveis falhas"], ["detalhado:configuracoes", "Detalhado: configurações corretas e dados obtidos"],
     ...Object.entries(META.report_levels).filter(([k]) => k !== "detalhado").map(([k, v]) => [k, `${v.label}: ${v.audience}`])];
   let h = `<div class="card"><div class="acts" style="margin:0 0 12px"><button class="s" id="back">← Voltar à lista</button>
     <label for="res-level" style="margin:0 4px 0 8px">Relatório:</label><select id="res-level" style="width:auto">${levelOpts.map(([k, label]) =>
