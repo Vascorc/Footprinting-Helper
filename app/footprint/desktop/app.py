@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import threading
+from html import escape as esc
 from dataclasses import asdict
 from datetime import date, datetime
 from pathlib import Path
@@ -20,7 +21,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication
                                QDateEdit, QDialog,
                                QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGraphicsDropShadowEffect, QGridLayout, QGroupBox, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
-                               QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
+                               QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
                                QStyle, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser,
                                QTimeEdit, QVBoxLayout, QWidget)
 
@@ -136,7 +137,169 @@ BADGES = {"Alta": "alta", "Média": "media", "Baixa": "baixa", "Concluída": "ok
 STEP_NAMES = {"http": "Cabeçalhos HTTP", "tech": "Tecnologias", "source": "Código-fonte", "urls": "URLs e ficheiros",
               "crawler": "Crawler e documentos", "dns": "DNS", "active": "Ficheiros públicos do servidor",
               "ports": "Portas (análise de IP)", "whois": "WHOIS do domínio", "rede": "Rede (dono dos IPs e network range)",
-              "motores": "Motores de pesquisa (Shodan)", "competitiva": "Informação competitiva"}
+              "motores": "Motores de pesquisa (Shodan)", "competitiva": "Informação competitiva",
+              "relatorio": "Relatório", "e-mail": "Envio por e-mail", "portas": "Portas"}
+FINAL_STEPS = ("relatorio", "e-mail", "portas")    # chaves de progresso que não são alvos
+
+
+def step_text(target: str, message: str) -> str:
+    """ "crawler: nível 1, 28 páginas" -> "exemplo.pt · Crawler e documentos: nível 1, 28 páginas"."""
+    if target in FINAL_STEPS:
+        return f"{STEP_NAMES[target]}: {message}"
+    name, sep, rest = message.partition(": ")
+    return f"{target} · {STEP_NAMES.get(name, name)}: {rest}" if sep else f"{target}: {message}"
+
+
+def job_step_counts(job: dict[str, Any]) -> tuple[int, int]:
+    states = [s for steps in [*job.get("steps", {}).values(), job.get("final_steps", {})] for s in steps.values()]
+    return sum(s == "concluído" for s in states), len(states)
+
+
+def job_progress_widget(job: dict[str, Any], inset: bool = True) -> QWidget:
+    """Barra fina com a percentagem e as etapas por baixo; sem etapas conhecidas (varrimento de IP) fica animada."""
+    holder = QWidget()
+    lay = QVBoxLayout(holder)
+    lay.setContentsMargins(*((8, 10, 8, 4) if inset else (0, 4, 0, 2)))
+    lay.setSpacing(4)
+    bar = QProgressBar()
+    bar.setObjectName("jobBar")
+    bar.setTextVisible(False)
+    meta = QLabel()
+    meta.setObjectName("rowMeta")
+    if "percent" in job:
+        bar.setRange(0, 100)
+        bar.setValue(job["percent"])
+        done, total = job_step_counts(job)
+        meta.setText(f"{job['percent']}%  ·  {done} de {total} etapas")
+    else:
+        bar.setRange(0, 0)
+        meta.setText("A correr…")
+    lay.addWidget(bar)
+    lay.addWidget(meta)
+    holder.setMinimumWidth(190)
+    return holder
+
+
+class JobStepsDialog(QDialog):
+    """Mostra, em tempo real, as etapas de uma análise em segundo plano: feitas, a correr e por fazer, mais o registo."""
+
+    MARKS = {"concluído": ("✓", "accent"), "a correr": ("●", "accent"), "pendente": ("○", "muted")}
+
+    def __init__(self, parent: QWidget | None, job_id: str, open_result: Callable[[str], None]) -> None:
+        super().__init__(parent)
+        self.job_id = job_id
+        self.open_result = open_result
+        self.setWindowTitle("Etapas da análise")
+        self.setObjectName("settingsDialog")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 16)
+        lay.setSpacing(8)
+        self.title = QLabel()
+        self.title.setObjectName("cardTitle")
+        self.title.setTextFormat(Qt.PlainText)
+        lay.addWidget(self.title)
+        self.bar = QProgressBar()
+        self.bar.setObjectName("jobBar")
+        self.bar.setTextVisible(False)
+        lay.addWidget(self.bar)
+        self.summary = QLabel()
+        self.summary.setObjectName("rowMeta")
+        lay.addWidget(self.summary)
+        self.steps = QLabel()
+        self.steps.setTextFormat(Qt.RichText)
+        self.steps.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.steps.setWordWrap(True)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.NoFrame)
+        area.setWidget(self.steps)
+        lay.addWidget(area, 1)
+        log_title = QLabel("Registo")
+        log_title.setObjectName("rowTitle")
+        lay.addWidget(log_title)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumHeight(150)
+        lay.addWidget(self.log)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.result_btn = QPushButton("Ver resultado")
+        self.result_btn.clicked.connect(self._open)
+        row.addWidget(self.result_btn)
+        close = QPushButton("Fechar")
+        close.clicked.connect(self.close)
+        row.addWidget(close)
+        lay.addLayout(row)
+        self._last = None
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(700)
+        self.resize(560, 620)
+        self.refresh()
+
+    def job(self) -> dict[str, Any] | None:
+        return jobs.jobs.get(self.job_id)
+
+    def _open(self) -> None:
+        job = self.job()
+        if job and job.get("scan_id"):
+            self.open_result(job["scan_id"])
+            self.close()
+
+    def _line(self, key: str, state: str, detail: str = "") -> str:
+        mark, color = self.MARKS.get(state, ("○", "muted"))
+        name = esc(STEP_NAMES.get(key, key))
+        if state == "a correr":
+            name = f"<b>{name}</b>" + (f" <span style='color:{THEME['muted']}'>· {esc(detail)}</span>" if detail else "")
+        elif state == "pendente":
+            name = f"<span style='color:{THEME['muted']}'>{name}</span>"
+        return (f"<tr><td style='color:{THEME[color]}; padding:3px 10px 3px 0; font-weight:700'>{mark}</td>"
+                f"<td style='padding:3px 0'>{name}</td></tr>")
+
+    def refresh(self) -> None:
+        job = self.job()
+        if job is None:
+            return
+        key = (job["status"], job.get("percent"), len(job.get("log", [])), THEME["accent"])
+        if key == self._last:
+            return
+        self._last = key
+        running = job["status"] == "a correr"
+        self.title.setText(", ".join(job["targets"]))
+        if "percent" in job:
+            self.bar.setRange(0, 100)
+            self.bar.setValue(job["percent"])
+            done, total = job_step_counts(job)
+            summary = f"{job['percent']}%  ·  {done} de {total} etapas concluídas"
+        else:
+            self.bar.setRange(0, 0 if running else 100)
+            self.bar.setValue(100)
+            summary = ""
+        state = {"a correr": "A correr", "concluida": "Concluída", "falhou": "Falhou"}.get(job["status"], job["status"])
+        if job.get("error"):
+            state += f": {job['error']}"
+        self.summary.setText(f"{state}  ·  {summary}" if summary else state)
+        html = []
+        for target, steps in job.get("steps", {}).items():
+            current = job["progress"].get(target, "")
+            html.append(f"<p style='margin:10px 0 2px 0'><b>{esc(target)}</b></p><table>")
+            for m, st in steps.items():
+                name, _, rest = current.partition(": ")
+                html.append(self._line(m, st, rest if name == m else ""))
+            html.append("</table>")
+        if job.get("final_steps"):
+            html.append("<p style='margin:10px 0 2px 0'><b>No fim</b></p><table>")
+            for m, st in job["final_steps"].items():
+                html.append(self._line(m, st, job["progress"].get(m, "")))
+            html.append("</table>")
+        if not html:
+            html.append(esc(job["progress"].get("portas", "") or "A começar…"))
+        self.steps.setText("".join(html))
+        self.log.setPlainText("\n".join(job.get("log", [])))
+        self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
+        self.result_btn.setEnabled(not running and bool(job.get("scan_id")))
+        if not running:
+            self.timer.stop()
 
 
 def _ui_icons(dark: bool) -> tuple[str, str]:
@@ -171,6 +334,7 @@ def apply_theme(app: QApplication, dark: bool) -> None:
     SEV_COLORS.update(SEV_COLORS_BY_THEME[dark])
     THEME.update(THEMES[dark])
     c["sev_alta"], c["sev_media"], c["sev_baixa"] = SEV_COLORS["alta"], SEV_COLORS["media"], SEV_COLORS["baixa"]
+    c["warn_bg"] = BADGE_COLORS["media"][2 if dark else 0]       # âmbar suave: chama a atenção sem gritar
     app.setStyle("Fusion")
     font = QFont()
     font.setFamilies(["Segoe UI Variable", "Segoe UI", "SF Pro Text", "Inter", "Noto Sans", "Helvetica Neue", "Arial"])
@@ -290,6 +454,8 @@ QFrame#homeRow {{ background:transparent; border:0; border-bottom:1px solid {lin
 QFrame#homeRow:hover, QFrame#homeRow:focus {{ background:{row}; }}
 QLabel#rowTitle {{ font-weight:600; font-size:14px; }}
 QLabel#rowMeta {{ color:{muted}; font-size:12.5px; }}
+QProgressBar#jobBar {{ background:{line}; border:0; border-radius:4px; min-height:8px; max-height:8px; }}
+QProgressBar#jobBar::chunk {{ background:{accent}; border-radius:4px; }}
 QLabel#score_alta {{ color:{sev_alta}; font-weight:700; font-size:15px; }}
 QLabel#score_media {{ color:{sev_media}; font-weight:700; font-size:15px; }}
 QLabel#score_baixa {{ color:{sev_baixa}; font-weight:700; font-size:15px; }}
@@ -317,6 +483,9 @@ QPushButton#disclosure {{ border:0; background:transparent; text-align:left; fon
 QPushButton#disclosure:hover {{ color:{accent}; border:0; }}
 QLabel#inlineError {{ color:{sev_alta}; font-size:13px; }}
 QLabel#inlineOk {{ color:{accent}; font-size:13px; }}
+QLabel#inlineWarn {{ color:{ink}; background:{warn_bg}; border:0; border-left:3px solid {sev_media}; border-radius:6px;
+                     font-size:13px; }}
+QCheckBox#authFlag::indicator {{ border:2px solid {sev_media}; }}
 QLabel#authText {{ color:{ink}; }}
 QLabel#detailTitle {{ font-size:15px; font-weight:600; }}
 QLabel#detailHead {{ font-size:12.5px; font-weight:600; color:{muted}; padding-top:6px; }}
@@ -953,8 +1122,13 @@ class InlineMessage(QLabel):
     def ok(self, text: str) -> None:
         self._show(text, "inlineOk")
 
+    def warn(self, text: str) -> None:
+        self._show(text, "inlineWarn")
+
     def _show(self, text: str, name: str) -> None:
         restyle(self, name)
+        # O aviso é um bloco com fundo: o espaço interior vai em margens (o QSS não aplica padding a este QLabel).
+        self.setContentsMargins(*((14, 9, 14, 9) if name == "inlineWarn" else (0, 0, 0, 0)))
         self.setText(text)
         self.setVisible(bool(text))
 
@@ -990,6 +1164,7 @@ class AuthCheck(QWidget):
         self.label.setWordWrap(True)
         self.label.setCursor(Qt.PointingHandCursor)
         self.label.mouseReleaseEvent = lambda _e: self.box.toggle()
+        self.box.toggled.connect(lambda on: on and self.flag(False))
         row.addWidget(self.box, 0, Qt.AlignTop)
         row.addWidget(self.label, 1)
         self.ask = QWidget()
@@ -1016,6 +1191,10 @@ class AuthCheck(QWidget):
 
     def ok(self) -> bool:
         return not self.pending() or self.box.isChecked()
+
+    def flag(self, on: bool = True) -> None:
+        """Realça a caixa (contorno âmbar) quando falta marcá-la; sai ao marcar."""
+        restyle(self.box, "authFlag" if on else "")
 
     def remember(self) -> None:
         pending = self.pending()
@@ -2252,9 +2431,9 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.home_flow)
         self.home_auth = AuthCheck()
         lay.addWidget(self.home_auth)
-        self.home_msg = hint("")
-        self.home_msg.setWordWrap(True)
-        self.home_msg.hide()
+        self.home_msg = InlineMessage()
+        self.home_auth.box.toggled.connect(lambda on: on and self.home_msg.clear())
+        self.home_msg.setMaximumWidth(720)
         lay.addWidget(self.home_msg)
         lay.addSpacing(18)
 
@@ -2409,7 +2588,7 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "home_jobs_box"):
             return
         running = [j for j in listing if j["status"] == "a correr"]
-        key = [(j["id"], tuple(j.get("progress", {}).items())) for j in running]
+        key = [(j["id"], j.get("percent"), tuple(j.get("progress", {}).items())) for j in running]
         if key == self._home_jobs_key:
             return
         self._home_jobs_key = key
@@ -2422,11 +2601,12 @@ class MainWindow(QMainWindow):
             name = QLabel(", ".join(j["targets"]))
             name.setObjectName("rowTitle")
             name.setTextFormat(Qt.PlainText)
-            progress = list(j.get("progress", {}).values())
-            step = QLabel(progress[-1] if progress else "A começar…")
+            progress = list(j.get("progress", {}).items())
+            step = QLabel(step_text(*progress[-1]) if progress else "A começar…")
             step.setObjectName("rowMeta")
             step.setWordWrap(True)
             bl.addWidget(name)
+            bl.addWidget(job_progress_widget(j, inset=False))
             bl.addWidget(step)
             self.home_jobs_box.addWidget(box)
         if not running:
@@ -2434,21 +2614,21 @@ class MainWindow(QMainWindow):
 
     def home_scan(self) -> None:
         targets = parse_targets(self.home_target.text())
-        self.home_msg.show()
         if not targets:
-            self.home_msg.setText("Escreva um domínio, por exemplo exemplo.pt.")
+            self.home_msg.warn("Escreva um domínio, por exemplo exemplo.pt.")
             return
         if not self.home_auth.ok():
-            self.home_msg.setText("Marque primeiro a confirmação de autorização para este domínio.")
+            self.home_auth.flag()
+            self.home_msg.warn("Marque primeiro a confirmação de autorização para este domínio.")
             return
         self.home_auth.remember()
         try:
             jobs.start(config_for(targets))
         except ValueError as exc:
-            self.home_msg.setText(str(exc))
+            self.home_msg.error(str(exc))
             return
         self.home_target.clear()
-        self.home_msg.setText(f"Análise de {', '.join(targets)} iniciada. O progresso aparece em A correr agora.")
+        self.home_msg.ok(f"Análise de {', '.join(targets)} iniciada. O progresso aparece em A correr agora.")
         self.poll_jobs()
 
     # --------------------------------------------------------------- analisar
@@ -2480,7 +2660,8 @@ class MainWindow(QMainWindow):
         self.scan_auth = AuthCheck()
         b.addWidget(self.scan_auth)
         self.scan_msg = InlineMessage()
-        b.addWidget(self.scan_msg)
+        self.scan_auth.box.toggled.connect(lambda on: on and self.scan_msg.clear())
+        b.addWidget(self.scan_msg, 0, Qt.AlignLeft)
         go = primary("Iniciar análise")
         go.clicked.connect(self.start_scan)
         r2 = QHBoxLayout()
@@ -2490,7 +2671,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(box)
 
         jbox, j = card("Em segundo plano")
-        self.jobs_table = make_table(["Início", "Alvos", "Estado", "Passo atual"])
+        self.jobs_table = make_table(["Início", "Alvos", "Estado", "Progresso", "Passo atual"])
         self.jobs_table.doubleClicked.connect(self.open_job_result)
         self.jobs_table.itemSelectionChanged.connect(self.update_job_buttons)
         self.jobs_empty = QLabel("Ainda não correu nenhuma análise nesta sessão. Indique um site ou domínio acima e "
@@ -2502,7 +2683,11 @@ class MainWindow(QMainWindow):
         j.addWidget(self.jobs_table, 1)
         self.jobs_open_btn = QPushButton("Ver resultado")
         self.jobs_open_btn.clicked.connect(self.open_job_result)
+        self.jobs_steps_btn = QPushButton("Ver etapas")
+        self.jobs_steps_btn.setToolTip("Lista das etapas da análise (feitas, a correr e por fazer) e o registo, em tempo real.")
+        self.jobs_steps_btn.clicked.connect(self.open_job_steps)
         r3 = QHBoxLayout()
+        r3.addWidget(self.jobs_steps_btn)
         r3.addWidget(self.jobs_open_btn)
         r3.addStretch(1)
         j.addLayout(r3)
@@ -2544,7 +2729,8 @@ class MainWindow(QMainWindow):
         if not targets:
             return self.scan_msg.error("Escreva pelo menos um site ou domínio, por exemplo exemplo.pt.")
         if not self.scan_auth.ok():
-            return self.scan_msg.error("Marque a confirmação de autorização para estes domínios.")
+            self.scan_auth.flag()
+            return self.scan_msg.warn("Marque a confirmação de autorização para estes domínios.")
         self.scan_auth.remember()
         jobs.start(config_for(targets, self.selected_flow()))
         self.scan_msg.ok(f"Análise de {', '.join(targets)} iniciada. O progresso aparece em baixo.")
@@ -2559,12 +2745,13 @@ class MainWindow(QMainWindow):
             if j.get("error"):
                 state += f": {j['error']}"
             mail = j.get("email")
-            detail = "\n".join(f"{t}: {m}" for t, m in j["progress"].items()) if running else (
+            detail = "\n".join(step_text(t, m) for t, m in j["progress"].items()) if running else (
                 ("Relatório enviado por e-mail." if mail["sent"] else f"E-mail falhou: {mail['error']}") if mail else "")
             if j.get("schedule"):
                 detail = f"[rotina: {j['schedule']}] " + detail
-            rows.append([j["started_at"].replace("T", " "), ", ".join(j["targets"]), state, detail])
-            keys.append(j.get("scan_id"))
+            pct = (str(j.get("percent", "")) if "percent" in j else "…") if running else ""
+            rows.append([j["started_at"].replace("T", " "), ", ".join(j["targets"]), state, pct, detail])
+            keys.append(j["id"])
             if not running and j["id"] not in self.finished_jobs:
                 self.finished_jobs.add(j["id"])
                 self.notify("Análise terminada" if j["status"] == "concluida" else "Análise falhou", ", ".join(j["targets"]))
@@ -2576,19 +2763,46 @@ class MainWindow(QMainWindow):
             self._jobs_rows = rows
             current = self.jobs_table.currentRow()
             fill(self.jobs_table, rows, keys)
+            for r, j in enumerate(listing):
+                if j["status"] == "a correr":
+                    item = self.jobs_table.item(r, 3)
+                    item.setText("")
+                    item.setSizeHint(QSize(210, 52))
+                    self.jobs_table.setCellWidget(r, 3, job_progress_widget(j))
+            self.jobs_table.resizeRowsToContents()
             if current >= 0:
                 self.jobs_table.selectRow(current)
             self.jobs_empty.setVisible(not rows)
             self.jobs_table.setVisible(bool(rows))
             self.update_job_buttons()
 
+    def selected_job(self) -> dict[str, Any] | None:
+        job_id = selected_key(self.jobs_table)
+        return jobs.jobs.get(job_id) if job_id else None
+
     def update_job_buttons(self) -> None:
-        self.jobs_open_btn.setEnabled(bool(selected_key(self.jobs_table)))
+        job = self.selected_job()
+        self.jobs_open_btn.setEnabled(bool(job and job["status"] != "a correr" and job.get("scan_id")))
+        self.jobs_steps_btn.setEnabled(job is not None)
 
     def open_job_result(self) -> None:
-        scan_id = selected_key(self.jobs_table)
-        if scan_id:
-            self.open_result(scan_id)
+        job = self.selected_job()
+        if job is None:
+            return
+        if job["status"] == "a correr" or not job.get("scan_id"):
+            self.open_job_steps()
+        else:
+            self.open_result(job["scan_id"])
+
+    def open_job_steps(self) -> None:
+        job = self.selected_job()
+        if job is None:
+            return
+        old = getattr(self, "_steps_dialog", None)
+        if old is not None:
+            old.close()
+        self._steps_dialog = JobStepsDialog(self, job["id"], self.open_result)
+        self._steps_dialog.show()
 
     # ------------------------------------------------------------------ fluxos
     def tab_flows(self) -> QWidget:

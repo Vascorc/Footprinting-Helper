@@ -14,7 +14,7 @@ from typing import Any, Callable
 from . import storage
 from .config import MODULES, PRESETS, PortScanOptions, ScanConfig
 from .engine.port_scan import PortScanError, diff_scans, mode_label, scan_ips
-from .engine.scan import run_scan
+from .engine.scan import STEP_DONE, run_scan
 from .reports.builder import generate_reports
 from .reports.builder import email_pdfs
 from .reports.mailer import MailError, send_report
@@ -103,6 +103,73 @@ def execute(config: ScanConfig, report_options: dict[str, Any] | None = None,
     return result
 
 
+# Peso de cada etapa na barra de progresso: o crawler e o varrimento de portas demoram muito mais do que um WHOIS.
+STEP_WEIGHTS = {"http": 1, "tech": 3, "source": 1, "active": 2, "crawler": 5, "dns": 2, "whois": 1, "competitiva": 2,
+                "rede": 2, "motores": 2, "urls": 1, "ports": 8, "relatorio": 2, "e-mail": 1}
+STEP_ORDER = ["http", "dns", "whois", "tech", "source", "active", "crawler", "competitiva", "rede", "motores", "urls",
+              "ports"]
+RUNNING_CREDIT = 0.35          # uma etapa a correr conta um pouco, para a barra não parecer parada
+
+
+def plan_steps(config: ScanConfig) -> list[str]:
+    """As etapas que scan_target vai fazer a cada alvo, pela ordem em que costumam acontecer."""
+    mods = set(config.modules) | {"http"}            # o pedido inicial corre sempre
+    if "competitiva" in mods:
+        mods.add("whois")                            # a informação competitiva usa o WHOIS
+    if not config.port_scan.enabled:
+        mods.discard("ports")
+    return [m for m in STEP_ORDER if m in mods]
+
+
+class StepTracker:
+    """Transforma as mensagens de progresso ("dns: em curso", "dns: concluído") em etapas e numa percentagem."""
+
+    def __init__(self, job: dict[str, Any], config: ScanConfig, email: bool) -> None:
+        self.job = job
+        plan = plan_steps(config)
+        job["steps"] = {t: {m: "pendente" for m in plan} for t in config.targets}
+        job["final_steps"] = {"relatorio": "pendente", **({"e-mail": "pendente"} if email else {})}
+        job["percent"] = 0
+
+    def update(self, target: str, message: str) -> None:
+        job = self.job
+        if target in job["final_steps"]:
+            # O relatório só começa depois de todos os alvos; o e-mail depois do relatório.
+            for steps in job["steps"].values():
+                for m in steps:
+                    steps[m] = "concluído"
+            for key in job["final_steps"]:
+                if key == target:
+                    job["final_steps"][key] = "a correr"
+                    break
+                job["final_steps"][key] = "concluído"
+        elif target in job["steps"]:
+            steps = job["steps"][target]
+            if message == STEP_DONE:                 # o alvo terminou (módulos sem resposta HTTP nunca chegam a correr)
+                for m in steps:
+                    steps[m] = "concluído"
+            else:
+                name, _, rest = message.partition(": ")
+                if name in steps and steps[name] != "concluído":
+                    steps[name] = "concluído" if rest == STEP_DONE else "a correr"
+        job["percent"] = self.percent()
+
+    def finish(self) -> None:
+        for steps in [*self.job["steps"].values(), self.job["final_steps"]]:
+            for m in steps:
+                steps[m] = "concluído"
+        self.job["percent"] = 100
+
+    def percent(self) -> int:
+        total = done = 0.0
+        for steps in [*self.job["steps"].values(), self.job["final_steps"]]:
+            for m, state in steps.items():
+                w = STEP_WEIGHTS.get(m, 1)
+                total += w
+                done += w if state == "concluído" else w * RUNNING_CREDIT if state == "a correr" else 0
+        return min(99, int(done * 100 / total)) if total else 0
+
+
 class JobManager:
     """Corre as análises em background e guarda o progresso para a interface consultar."""
 
@@ -116,17 +183,22 @@ class JobManager:
         job = {"id": job_id, "status": "a correr", "targets": config.targets, "flow": config.preset,
                "started_at": datetime.now().isoformat(timespec="seconds"), "progress": {}, "log": [],
                "scan_id": None, "error": None, "schedule": schedule_name}
+        options = {**storage.load_settings().get("report", {}), **(report_options or {})}
+        tracker = StepTracker(job, config, bool(options.get("email_enabled")))
         with self._lock:
             self.jobs[job_id] = job
 
         def on_progress(target: str, message: str) -> None:
-            job["progress"][target] = message
+            if message != STEP_DONE:
+                job["progress"][target] = message
             job["log"].append(f"{datetime.now():%H:%M:%S} {target}: {message}")
             del job["log"][:-200]
+            tracker.update(target, message)
 
         def work() -> None:
             try:
                 result = execute(config, report_options, on_progress, schedule_name)
+                tracker.finish()
                 job.update(status="concluida", scan_id=result["scan_id"], email=result.get("email"))
             except Exception as exc:
                 job.update(status="falhou", error=f"{type(exc).__name__}: {exc}")

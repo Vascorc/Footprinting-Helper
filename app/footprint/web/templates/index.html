@@ -17,6 +17,7 @@ nav button.on{color:var(--accent);border-bottom-color:var(--accent);font-weight:
 main{max-width:1080px;margin:0 auto;padding:20px 16px 60px}
 section{display:none}section.on{display:block}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px;margin-bottom:16px}
+.jobbar{height:8px;border-radius:4px;background:var(--line);overflow:hidden;margin:6px 0 3px;min-width:160px}.jobbar i{display:block;height:100%;background:var(--accent);transition:width .4s}
 .card h2{font-size:16px;margin:0 0 4px}.hint{color:var(--muted);font-size:13.5px;margin:0 0 12px}
 label{display:block;font-weight:600;font-size:13.5px;margin:12px 0 4px}
 input[type=text],input[type=email],input[type=password],input[type=number],input[type=time],input[type=date],select,textarea{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--ink);font:inherit}
@@ -402,10 +403,12 @@ async function pollJobs() {
   $("jobs").innerHTML = '<div class="tw"><table><tr><th>Início</th><th>Alvos</th><th>Estado</th><th></th></tr>' + list.map(j => {
     const running = j.status === "a correr";
     const prog = Object.entries(j.progress).map(([t, m]) => `${esc(t)}: ${esc(m)}`).join("<br>");
+    const states = [...Object.values(j.steps || {}), j.final_steps || {}].flatMap(o => Object.values(o));
+    const bar = running && "percent" in j ? `<div class="jobbar"><i style="width:${j.percent}%"></i></div><span class="hint">${j.percent}% · ${states.filter(s => s === "concluído").length} de ${states.length} etapas</span><br>` : "";
     const mail = j.email ? (j.email.sent ? " · e-mail enviado" : " · e-mail falhou: " + esc(j.email.error)) : "";
     return `<tr><td>${esc(j.started_at.replace("T", " "))}${j.schedule ? `<br><span class="hint">rotina: ${esc(j.schedule)}</span>` : ""}</td>
       <td>${j.targets.map(esc).join("<br>")}</td>
-      <td>${running ? '<span class="spin"></span>' : ""}${esc(j.status)}${esc(j.error ? ": " + j.error : "")}${mail}${running ? `<br><span class="hint">${prog}</span>` : ""}</td>
+      <td>${running ? '<span class="spin"></span>' : ""}${esc(j.status)}${esc(j.error ? ": " + j.error : "")}${mail}${running ? `<br>${bar}<span class="hint">${prog}</span>` : ""}</td>
       <td>${j.scan_id ? `<button class="s" data-open="${esc(j.scan_id)}">Ver resultado</button>` : ""}</td></tr>`; }).join("") + "</table></div>";
   $("jobs").querySelectorAll("[data-open]").forEach(b => b.onclick = () => { show("resultados"); openResult(b.dataset.open); });
   list.forEach(j => { if (j.status !== "a correr" && !seenDone.has(j.id)) { seenDone.add(j.id); if (!firstJobs && $("t-resultados").classList.contains("on")) loadResults(); } });

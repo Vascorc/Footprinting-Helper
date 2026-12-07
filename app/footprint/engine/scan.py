@@ -282,6 +282,11 @@ def _collect_target_ips(http_data: dict[str, Any] | None, dns_data: dict[str, An
     return ips, notes
 
 
+# Marcador de etapa terminada: "dns: concluído" fecha o módulo dns e "concluído" sozinho fecha o alvo. O gestor de
+# tarefas (pipeline.JobManager) usa-o para calcular a percentagem e a lista de etapas que a interface mostra.
+STEP_DONE = "concluído"
+
+
 async def scan_target(target: str, config: ScanConfig, progress: Progress | None = None) -> dict[str, Any]:
     say = progress or (lambda _m: None)
     url = normalize_target(target)
@@ -298,6 +303,7 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
         say("http: a pedir a página inicial")
         http = await analyze_http(client, url)
         response = http.pop("_response", None)
+        say(f"http: {STEP_DONE}")
         if "http" in mods:
             result["http"] = http
             result["modules_run"].append("http")
@@ -315,6 +321,7 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
                 result["modules_run"].append(name)
             except Exception as exc:  # um módulo falhado não deita abaixo a análise
                 result["errors"][name] = f"{type(exc).__name__}: {exc}"
+            say(f"{name}: {STEP_DONE}")
 
         async def sync(fn, *a):
             return fn(*a)
@@ -347,6 +354,7 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
                 result["competitiva"] = {"skipped": "O alvo é um endereço IP ou um nome local: sem informação "
                                                     "competitiva a procurar."}
                 result["modules_run"].append("competitiva")
+                say(f"competitiva: {STEP_DONE}")
             else:
                 await run("competitiva", analyze_competitive(domain, client, result.get("whois")))
         if "whois" not in mods:                 # só foi pedido para a informação competitiva
@@ -407,6 +415,7 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
                 result["modules_run"].append("urls")
             except Exception as exc:
                 result["errors"]["urls"] = f"{type(exc).__name__}: {exc}"
+            say(f"urls: {STEP_DONE}")
 
         # Análise de IP: varrimento de portas aos IPs encontrados por http/DNS. Mais intrusivo do que o
         # resto da análise, por isso só corre quando o fluxo o pede explicitamente (config.port_scan.enabled).
@@ -448,6 +457,7 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
                     result["errors"]["ports"] = str(exc)
                 except Exception as exc:
                     result["errors"]["ports"] = f"{type(exc).__name__}: {exc}"
+            say(f"ports: {STEP_DONE}")
 
     result = _strip_private(result)
     result["summary"] = summarize(result, config.port_scan.extra_ips)
@@ -462,6 +472,13 @@ async def run_scan(config: ScanConfig, progress: Callable[[str, str], None] | No
     started = datetime.now(timezone.utc)
 
     async def one(target: str) -> dict[str, Any]:
+        try:
+            return await _one(target)
+        finally:
+            if progress:
+                progress(target, STEP_DONE)
+
+    async def _one(target: str) -> dict[str, Any]:
         async with sem:
             cb = (lambda m, t=target: progress(t, m)) if progress else None
             try:
