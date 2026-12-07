@@ -138,7 +138,8 @@ STEP_NAMES = {"http": "Cabeçalhos HTTP", "tech": "Tecnologias", "source": "Cód
               "crawler": "Crawler e documentos", "dns": "DNS", "active": "Ficheiros públicos do servidor",
               "ports": "Portas (análise de IP)", "whois": "WHOIS do domínio", "rede": "Rede (dono dos IPs e network range)",
               "motores": "Motores de pesquisa (Shodan)", "competitiva": "Informação competitiva",
-              "relatorio": "Relatório", "e-mail": "Envio por e-mail", "portas": "Portas"}
+              "relatorio": "Relatório", "e-mail": "Envio por e-mail", "portas": "Portas",
+              "bloqueio": "Bloqueio do IP", "aviso": "Aviso"}
 FINAL_STEPS = ("relatorio", "e-mail", "portas")    # chaves de progresso que não são alvos
 
 
@@ -1409,7 +1410,8 @@ class PortScanFieldSet(QWidget):
         self.mode = QComboBox()
         self.mode.addItem("Conservador: sondas espaçadas (recomendado)", "furtivo")
         self.mode.addItem("Rajada: tudo de seguida, mais alarmes", "rajada")
-        self.mode.setItemData(0, "Sondas espaçadas, uma de cada vez, para não disparar alarmes do IDS/IPS.", Qt.ToolTipRole)
+        self.mode.setItemData(0, "Sondas espaçadas, uma de cada vez, para não disparar alarmes do IDS/IPS. Também espaça os pedidos "
+                                   "ao site (no máximo 2 de cada vez, meio segundo entre pedidos).", Qt.ToolTipRole)
         self.mode.setItemData(1, RAJADA_WARNING, Qt.ToolTipRole)
         form.addRow("Velocidade:", self.mode)
         self.rajada_warning = QLabel("⚠ " + RAJADA_WARNING)

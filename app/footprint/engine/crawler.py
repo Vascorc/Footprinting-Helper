@@ -9,7 +9,7 @@ from urllib.robotparser import RobotFileParser
 import httpx
 from bs4 import BeautifulSoup
 
-from ..config import USER_AGENT
+from ..config import USER_AGENT, USER_AGENT_TOKEN
 from .doc_metadata import SUPPORTED, extract_metadata
 from .source_analysis import extract_emails, extract_names, extract_phones
 from .urls_files import extract_links
@@ -55,7 +55,7 @@ async def crawl(client: httpx.AsyncClient, start_url: str, max_depth: int = 2, m
         pass
 
     def allowed(url: str) -> bool:
-        return not robots_found or robots.can_fetch(USER_AGENT, url)
+        return not robots_found or robots.can_fetch(USER_AGENT_TOKEN, url)
 
     visited: set[str] = set()
     all_urls: list[str] = []

@@ -13,7 +13,7 @@ from .competitive import analyze_competitive
 from .crawler import crawl
 from .dns_analysis import analyze_dns, reverse_lookup
 from .http_analysis import analyze_http
-from .net import host_of, make_client, normalize_target, registered_domain
+from .net import TargetGuard, host_of, make_client, normalize_target, registered_domain
 from .network_info import analyze_network
 from .search_engines import analyze_search_engines
 from .whois_lookup import is_ip, lookup_domain
@@ -297,8 +297,24 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
         "modules_run": [], "errors": {}, "tool_version": __version__,
     }
     mods = set(config.modules)
+    host = result["host"]
+    # O modo do fluxo vale também para os pedidos ao site: no conservador vão espaçados (ver net.TargetGuard).
+    guard = TargetGuard(host if is_ip(host) else registered_domain(host),
+                        pace=config.port_scan.mode != "rajada")
+    result["http_pacing"] = guard.pace
 
-    async with make_client(config.timeout) as client:
+    def blocked() -> bool:
+        """Diz se o site deixou de responder; da primeira vez, avisa e regista-o no resultado."""
+        if guard.blocked_at and "blocked" not in result:
+            msg = (f"O site deixou de responder às {guard.blocked_at}, a meio da análise ({guard.blocked_reason}). "
+                   "É provável que uma firewall/WAF tenha bloqueado o seu IP: os passos seguintes que tocam no site "
+                   "foram interrompidos e os resultados podem estar incompletos.")
+            result["blocked"] = {"at": guard.blocked_at, "reason": guard.blocked_reason, "message": msg}
+            result["errors"]["bloqueio"] = msg
+            say(f"aviso: o site deixou de responder às {guard.blocked_at}; passos que tocam no site interrompidos")
+        return bool(guard.blocked_at)
+
+    async with make_client(config.timeout, guard=guard) as client:
         # O pedido inicial e sempre necessario: os módulos seguintes analisam esta resposta.
         say("http: a pedir a página inicial")
         http = await analyze_http(client, url)
@@ -378,7 +394,7 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
                 await run("motores", analyze_search_engines(result["host"], domain, ips, client))
 
         # As páginas de erro (URL aleatório, .php, .aspx, .jsp) completam a deteção de tecnologias.
-        if result.get("tech") and response is not None:
+        if result.get("tech") and response is not None and not blocked():
             try:
                 pages = (result.get("active") or {}).get("_error_pages")
                 if pages is None:
@@ -431,7 +447,12 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
                                      "CAA e CNAME, avaliou o SPF e o DMARC, testou a transferência de zona (AXFR) em cada "
                                      "servidor de nomes e procurou subdomínios nos certificados públicos (crt.sh).")
         _log_recon(result)
-        if "ports" in mods and config.port_scan.enabled:
+        if "ports" in mods and config.port_scan.enabled and blocked():
+            # O IP de onde se analisa já está bloqueado: varrer portas só prolongava o bloqueio.
+            result["errors"]["ports"] = (f"Não foi feito: o site deixou de responder às {guard.blocked_at} (provável "
+                                         "bloqueio do IP), por isso o varrimento de portas não foi iniciado.")
+            say(f"ports: {STEP_DONE}")
+        elif "ports" in mods and config.port_scan.enabled:
             ips, ip_notes = _collect_target_ips(http, result.get("dns"), result.get("tech"), config.port_scan)
             cmdlog.write("ip-discovery", "footprint", result["host"], None,
                          "IPs identificados para analisar: " + (", ".join(ips) or "nenhum")
@@ -459,6 +480,7 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
                     result["errors"]["ports"] = f"{type(exc).__name__}: {exc}"
             say(f"ports: {STEP_DONE}")
 
+    blocked()
     result = _strip_private(result)
     result["summary"] = summarize(result, config.port_scan.extra_ips)
     result["duration_seconds"] = round(time.time() - started, 1)
