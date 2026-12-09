@@ -26,8 +26,11 @@ FILE_TYPES: dict[str, tuple[str, ...]] = {
 }
 SENSITIVE_GROUPS = {"Backups e arquivos", "Configuracao", "Source maps"}
 ENDPOINT_RX = re.compile(
-    r"""(?:fetch|axios(?:\.(?:get|post|put|delete|patch))?|\.open)\s*\(\s*(?:["'](?:GET|POST|PUT|DELETE|PATCH)["']\s*,\s*)?["'`]([^"'`\s]{2,200})["'`]"""
-    r"""|["'`]((?:https?://[^"'`\s]+)?/(?:api|rest|graphql|v\d+|ajax|wp-json)/[^"'`\s]{0,200})["'`]""", re.I)
+    r"""(?:fetch|axios(?:\.(?P<verb>get|post|put|delete|patch))?|\.open)\s*\(\s*"""
+    r"""(?:["'](?P<method>GET|POST|PUT|DELETE|PATCH)["']\s*,\s*)?["'`](?P<call>[^"'`\s]{2,200})["'`]"""
+    r"""|["'`](?P<url>(?:https?://[^"'`\s]+)?(?:/(?:api|rest|graphql|v\d+|ajax|wp-json)/[^"'`\s]{0,200}"""
+    r"""|/wp-admin/admin-(?:ajax|post)\.php[^"'`\s]{0,120}|/xmlrpc\.php|\?rest_route=[^"'`\s]{0,200}))["'`]""", re.I)
+_METHOD_OPT_RX = re.compile(r"""method\s*:\s*["'](GET|POST|PUT|DELETE|PATCH)["']""", re.I)
 
 
 def extract_links(html: str, base_url: str, navigable_only: bool = False) -> list[str]:
@@ -44,13 +47,46 @@ def extract_links(html: str, base_url: str, navigable_only: bool = False) -> lis
     return list(dict.fromkeys(links))
 
 
-def extract_endpoints(html: str, base_url: str) -> list[str]:
-    found = []
+def extract_endpoints_detailed(html: str, base_url: str, seen_on: str = "") -> list[dict[str, Any]]:
+    """Endpoints referenciados no código da página, com o método (quando dá para saber) e onde foram vistos."""
+    out: list[dict[str, Any]] = []
     for m in ENDPOINT_RX.finditer(html):
-        raw = m.group(1) or m.group(2)
-        if raw and not raw.startswith(("data:", "blob:")) and "${" not in raw:
-            found.append(urljoin(base_url, raw))
-    return sorted(set(found))
+        raw = m.group("call") or m.group("url")
+        if not raw or raw.startswith(("data:", "blob:")) or "${" in raw:
+            continue
+        method = (m.group("method") or (m.group("verb") or "").upper() or "").upper()
+        if not method and m.group("call") is not None:
+            # fetch('url', {method:'POST'}): o método está no objeto de opções, a seguir ao URL.
+            opt = _METHOD_OPT_RX.search(html, m.end(), m.end() + 160)
+            if opt:
+                method = opt.group(1).upper()
+        kind = "fetch/XHR" if m.group("call") is not None else "URL"
+        out.append({"url": urljoin(base_url, raw), "method": method, "kind": kind, "seen_on": seen_on or base_url})
+    return out
+
+
+def extract_endpoints(html: str, base_url: str) -> list[str]:
+    return sorted({e["url"] for e in extract_endpoints_detailed(html, base_url)})
+
+
+def extract_forms(html: str, page_url: str) -> list[dict[str, Any]]:
+    """Formulários HTML da página: action (endpoint), método e nomes/tipos dos campos (os parâmetros que recebe)."""
+    soup = BeautifulSoup(html, "lxml")
+    forms: list[dict[str, Any]] = []
+    for f in soup.find_all("form"):
+        action = (f.get("action") or "").strip()
+        action_url = urljoin(page_url, action) if action and not action.startswith(("javascript:", "#")) else page_url
+        method = (f.get("method") or "GET").strip().upper() or "GET"
+        fields: list[dict[str, str]] = []
+        for el in f.find_all(["input", "select", "textarea", "button"]):
+            name = el.get("name")
+            if not name:
+                continue
+            ftype = (el.get("type") or el.name or "").lower()
+            fields.append({"name": name, "type": ftype})
+        forms.append({"action": action_url, "method": method, "fields": fields,
+                      "has_password": any(x["type"] == "password" for x in fields), "page": page_url})
+    return forms
 
 
 def analyze_urls(urls: Iterable[str], base_url: str, html_pages: Iterable[str] = ()) -> dict[str, Any]:
@@ -93,10 +129,26 @@ def analyze_urls(urls: Iterable[str], base_url: str, html_pages: Iterable[str] =
                     files[group].append(url)
                 break
 
-    endpoints: set[str] = set()
-    for html in html_pages:
-        endpoints.update(extract_endpoints(html, base_url))
+    # As páginas podem vir como texto (só o HTML) ou como {"url", "html"} para saber em que subpágina foi visto.
+    endpoints_detail: dict[tuple[str, str], dict[str, Any]] = {}
+    forms: dict[tuple[str, str, tuple[str, ...]], dict[str, Any]] = {}
+    for item in html_pages:
+        if isinstance(item, dict):
+            page_url, html = item.get("url") or base_url, item.get("html") or ""
+        else:
+            page_url, html = base_url, item
+        for e in extract_endpoints_detailed(html, base_url, page_url):
+            key = (e["url"], e["method"])
+            if key in endpoints_detail:
+                if e["seen_on"] not in endpoints_detail[key]["seen_on"]:
+                    endpoints_detail[key]["seen_on"].append(e["seen_on"])
+            else:
+                endpoints_detail[key] = {**e, "seen_on": [e["seen_on"]]}
+        for fm in extract_forms(html, page_url):
+            key = (fm["action"], fm["method"], tuple(x["name"] for x in fm["fields"]))
+            forms.setdefault(key, fm)
 
+    endpoints = sorted({k[0] for k in endpoints_detail})
     return {
         "internal_url_count": len(internal),
         "directory_tree": tree,
@@ -104,7 +156,9 @@ def analyze_urls(urls: Iterable[str], base_url: str, html_pages: Iterable[str] =
         "interesting_parameters": sorted(p["name"] for p in params.values() if p["interesting"]),
         "files": files,
         "sensitive_files": [u for g in SENSITIVE_GROUPS for u in files.get(g, [])],
-        "endpoints": sorted(endpoints),
+        "endpoints": endpoints,
+        "endpoints_detail": sorted(endpoints_detail.values(), key=lambda e: e["url"]),
+        "forms": list(forms.values()),
         "subdomains": sorted(subdomains),
         "external_domains": [{"domain": d, "references": n} for d, n in
                              sorted(external.items(), key=lambda kv: -kv[1])],

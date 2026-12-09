@@ -61,6 +61,7 @@ async def crawl(client: httpx.AsyncClient, start_url: str, max_depth: int = 2, m
     all_urls: list[str] = []
     pages: list[dict[str, Any]] = []
     html_pages: list[str] = []
+    pages_html: list[dict[str, str]] = []
     emails: dict[str, dict[str, Any]] = {}
     phones: set[str] = set()
     names: dict[str, str] = {}
@@ -83,6 +84,7 @@ async def crawl(client: httpx.AsyncClient, start_url: str, max_depth: int = 2, m
         if render_js:
             html = await _render_js(url, timeout) or html
         html_pages.append(html)
+        pages_html.append({"url": str(r.url), "html": html})
         soup = BeautifulSoup(html, "lxml")
         for e in extract_emails(html, soup):
             emails.setdefault(e["email"], {**e, "found_on": url})
@@ -154,4 +156,5 @@ async def crawl(client: httpx.AsyncClient, start_url: str, max_depth: int = 2, m
         "skipped_by_robots": skipped_by_robots[:50],
         "_all_urls": all_urls,
         "_html_pages": html_pages,
+        "_pages_html": pages_html,
     }

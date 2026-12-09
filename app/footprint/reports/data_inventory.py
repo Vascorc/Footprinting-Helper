@@ -226,7 +226,7 @@ def _service_rows(t: dict[str, Any]) -> tuple[list[list[str]], list[list[str]]]:
 
 
 def build_data_blocks(t: dict[str, Any]) -> list[Block]:
-    from .builder import CODE, H, L, P, T
+    from .builder import H, L, P, T
 
     b: list[Block] = [H("Dados obtidos"),
                       P("Tudo o que o footprinting descobriu sobre o alvo, tal como foi encontrado, do mais geral (nomes e "
@@ -301,12 +301,34 @@ def build_data_blocks(t: dict[str, Any]) -> list[Block]:
             b.append(L(["Ficheiro sensível: " + u for u in urls["sensitive_files"]]))
         if urls.get("interesting_parameters"):
             b.append(P("Parâmetros interessantes nos URLs: " + ", ".join(urls["interesting_parameters"]) + "."))
-        if urls.get("endpoints"):
-            b.append(CODE("Endpoints encontrados no código das páginas", urls["endpoints"]))
         ext = urls.get("external_domains") or []
         if ext:
             b.append(P("Domínios externos referenciados: " + ", ".join(
                 f"{e['domain']} ({e['references']})" if isinstance(e, dict) else str(e) for e in ext) + "."))
+    endpoints_detail = urls.get("endpoints_detail") or []
+    forms = urls.get("forms") or []
+    rest = t.get("rest_api") or {}
+    if endpoints_detail or forms or rest.get("routes"):
+        section("Endpoints, formulários e API")
+        if endpoints_detail:
+            b.append(P("Endpoints chamados pelo código da página indicada e das subpáginas (o método é o que dá para "
+                       "inferir do código):"))
+            b.append(T(["Endpoint", "Método", "Origem", "Visto em"],
+                       [[e.get("url", "-"), e.get("method") or "-", e.get("kind") or "-",
+                         ", ".join(e.get("seen_on", [])) or "-"] for e in endpoints_detail]))
+        if forms:
+            b.append(P("Formulários HTML (o action é o endpoint que recebe a submissão; os campos são os parâmetros):"))
+            b.append(T(["Formulário (action)", "Método", "Campos", "Página"],
+                       [[f.get("action", "-"), f.get("method") or "-",
+                         ", ".join(x["name"] + (f" ({x['type']})" if x.get("type") else "")
+                                   for x in f.get("fields", [])) or "-",
+                         f.get("page", "-")] for f in forms]))
+        if rest.get("routes"):
+            b.append(P(f"API REST do WordPress ({rest.get('source', '/wp-json/')}). Namespaces: "
+                       + (", ".join(rest.get("namespaces", [])) or "-") + "."))
+            b.append(T(["Rota", "Métodos", "Observação"],
+                       [[r.get("route", "-"), ", ".join(r.get("methods", [])) or "-", r.get("note") or "-"]
+                        for r in rest["routes"]]))
     comp = (t.get("competitiva") or {}).get("table") or {}
     if any(comp.values()):
         section("Informação sobre a organização")

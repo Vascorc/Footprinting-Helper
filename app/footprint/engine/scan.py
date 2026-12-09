@@ -26,6 +26,7 @@ from .source_analysis import analyze_source
 from .tech_detect import detect_technologies, enrich_with_error_pages, enrich_with_files, enrich_with_probes
 from .tech_fetch import fetch_cms_probes, fetch_script_files, render_probe
 from .urls_files import analyze_urls, extract_links, osint_links
+from .rest_api import enumerate_rest
 
 Progress = Callable[[str], None]
 SEVERITY_WEIGHT = {"alta": 15, "media": 6, "baixa": 2}
@@ -408,7 +409,9 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
         if "urls" in mods and response is not None:
             crawler = result.get("crawler") or {}
             all_urls = list(crawler.get("_all_urls", [])) or (extract_links(html, final_url) if html else [])
-            pages = crawler.get("_html_pages") or ([html] if html else [])
+            # Páginas com o respetivo URL (página indicada + subpáginas), para atribuir cada endpoint/formulário à sua página.
+            pages = crawler.get("_pages_html") or [{"url": final_url, "html": h}
+                                                   for h in (crawler.get("_html_pages") or ([html] if html else []))]
             try:
                 result["urls"] = analyze_urls(all_urls, final_url, pages)
                 result["urls"]["osint_links"] = osint_links(result["host"])
@@ -416,6 +419,33 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
             except Exception as exc:
                 result["errors"]["urls"] = f"{type(exc).__name__}: {exc}"
             say(f"urls: {STEP_DONE}")
+
+        # API REST do WordPress: o /wp-json/ é público e lista os namespaces e rotas (core e plugins). Só é pedido
+        # quando há sinais de WordPress, para não acrescentar um pedido a sites que não o usam.
+        if response is not None:
+            crawler = result.get("crawler") or {}
+            urls_seen = list(crawler.get("_all_urls", [])) or (extract_links(html, final_url) if html else [])
+            tech_names = " ".join((t.get("name") or "").lower() for t in (result.get("tech") or {}).get("technologies", []))
+            # Sinais de WordPress em qualquer lado: tecnologias, página inicial, links, endpoints já recolhidos
+            # (ex. /wp-json/...) ou o HTML de qualquer subpágina. Olhar só a página inicial deixava passar sites
+            # cujo /wp-json aparece apenas nas subpáginas.
+            endpoints_seen = (result.get("urls") or {}).get("endpoints", [])
+            pages_html = crawler.get("_pages_html", [])
+            if ("wordpress" in tech_names
+                    or "wp-json" in (html or "") or "wp-content" in (html or "")
+                    or any("wp-json" in u or "wp-content" in u for u in urls_seen)
+                    or any("wp-json" in e or "wp-content" in e for e in endpoints_seen)
+                    or any("wp-json" in (p.get("html") or "") or "wp-content" in (p.get("html") or "")
+                           for p in pages_html)):
+                try:
+                    say("rest: a enumerar a API REST (/wp-json/)")
+                    rest = await enumerate_rest(client, final_url)
+                    if rest.get("available"):
+                        result["rest_api"] = rest
+                        result["modules_run"].append("rest_api")
+                except Exception as exc:
+                    result["errors"]["rest_api"] = f"{type(exc).__name__}: {exc}"
+                say(f"rest: {STEP_DONE}")
 
         # Análise de IP: varrimento de portas aos IPs encontrados por http/DNS. Mais intrusivo do que o
         # resto da análise, por isso só corre quando o fluxo o pede explicitamente (config.port_scan.enabled).
