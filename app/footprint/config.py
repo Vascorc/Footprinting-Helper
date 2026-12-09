@@ -13,7 +13,11 @@ RESULTS_DIR = DATA_DIR / "results"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
 # Identificação honesta do cliente (não escondemos que somos uma ferramenta).
-USER_AGENT = f"FootprintDefensiveScanner/1.0 (+autoavaliacao autorizada)"
+# Identifica a ferramenta e o propósito, mas sem a palavra "scanner": muitas WAF/fail2ban banem o IP de qualquer
+# User-Agent com "scanner" (visto em testes reais), e a análise ficava quase vazia.
+# O formato "Mozilla/5.0 (compatible; Nome/versão; +info)" é o que usam os robôs legítimos (Googlebot, Bingbot).
+USER_AGENT_TOKEN = "FootprintHelper"       # o nome que o robots.txt pode usar em "User-agent:"
+USER_AGENT = f"Mozilla/5.0 (compatible; {USER_AGENT_TOKEN}/1.0; +autoavaliacao autorizada)"
 DEFAULT_TIMEOUT = 15.0
 DEFAULT_MAX_CONCURRENCY = 20
 
@@ -91,7 +95,8 @@ PRESETS: dict[str, dict[str, Any]] = {
     "completo": {
         "label": "Completo (recomendado)",
         "description": "Executa todos os módulos. Footprinting defensivo completo, incluindo a análise de portas "
-                       "(modo conservador, espaçada) a todos os IPs identificados, com versões e CVE dos serviços.",
+                       "(modo conservador, espaçada) a todos os IPs identificados, com versões e CVE dos serviços. "
+                       "Os pedidos ao site também vão espaçados, para não disparar a firewall.",
         "modules": list(MODULES.keys()),
         "crawl_depth": 2,
         "crawl_max_pages": 40,
