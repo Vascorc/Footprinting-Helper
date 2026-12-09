@@ -96,10 +96,21 @@ PRESETS: dict[str, dict[str, Any]] = {
         "label": "Completo (recomendado)",
         "description": "Executa todos os módulos. Footprinting defensivo completo, incluindo a análise de portas "
                        "(modo conservador, espaçada) a todos os IPs identificados, com versões e CVE dos serviços. "
-                       "Os pedidos ao site também vão espaçados, para não disparar a firewall.",
+                       "Os pedidos ao site vão espaçados e, se o site bloquear a análise, ela para e avisa.",
         "modules": list(MODULES.keys()),
         "crawl_depth": 2,
         "crawl_max_pages": 40,
+        "port_scan": {"enabled": True, "mode": "furtivo", "preset": "conhecidas", "scripts": "vulners"},
+    },
+    "ataque": {
+        "label": "Simulação de atacante (intrusivo)",
+        "description": "O mesmo que o Completo, mais as sondas que um ataque automático faz: páginas que não existem "
+                       "(.php, .aspx, .jsp) e caminhos de CMS (wp-json, readme, CHANGELOG). Mostra o que um atacante "
+                       "consegue saber, e se o site tem proteção: muitos sites bloqueiam o IP ao detetar estas sondas.",
+        "modules": list(MODULES.keys()),
+        "crawl_depth": 2,
+        "crawl_max_pages": 40,
+        "attack_probes": True,
         "port_scan": {"enabled": True, "mode": "furtivo", "preset": "conhecidas", "scripts": "vulners"},
     },
     "rapido": {
@@ -206,6 +217,10 @@ class ScanConfig:
     timeout: float = DEFAULT_TIMEOUT
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY
     port_scan: PortScanOptions = field(default_factory=PortScanOptions)
+    # Sondas de atacante: páginas inexistentes (.php, .aspx, .jsp) e caminhos de CMS (wp-json, readme, CHANGELOG…).
+    # Mostram o que um ataque automático consegue saber, mas muitos sites banem o IP ao vê-las;
+    # por isso ficam fora do "Completo" e só correm no fluxo de simulação de atacante (ou num fluxo próprio).
+    attack_probes: bool = False
 
     @classmethod
     def from_preset(cls, targets: list[str], preset: str = "completo", **overrides: Any) -> "ScanConfig":
@@ -217,6 +232,7 @@ class ScanConfig:
             crawl_depth=p.get("crawl_depth", 2),
             crawl_max_pages=p.get("crawl_max_pages", 40),
             port_scan=PortScanOptions.from_dict(p.get("port_scan")),
+            attack_probes=bool(p.get("attack_probes", False)),
         )
         base.update({k: v for k, v in overrides.items() if v is not None})
         if isinstance(base.get("port_scan"), dict):

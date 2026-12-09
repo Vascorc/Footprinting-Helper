@@ -21,7 +21,7 @@ from ..engine.provenance import _ctx, ip_origin_text, ip_origins, nmap_commands,
 
 Block = dict[str, Any]
 # Ordem das áreas no relatório.
-AREAS = ["HTTP", "Cookies", "Código-fonte", "URLs e ficheiros", "Ficheiros públicos", "DNS", "E-mail", "WHOIS",
+AREAS = ["Proteção ativa", "HTTP", "Cookies", "Código-fonte", "URLs e ficheiros", "Ficheiros públicos", "DNS", "E-mail", "WHOIS",
          "Portas", "Shodan"]
 MODULE_LABELS = {"http": "HTTP (cabeçalhos e HTTPS)", "tech": "Tecnologias", "source": "Código-fonte da página",
                  "urls": "URLs e ficheiros", "crawler": "Crawler e documentos", "dns": "DNS e e-mail (SPF/DMARC)",
@@ -473,11 +473,50 @@ def _shodan_checks(t: dict[str, Any], ips: dict[str, list[str]]) -> list[dict[st
     return out
 
 
-def good_checks(t: dict[str, Any], extra_ips: list[str] | tuple[str, ...] = ()) -> list[dict[str, Any]]:
+def _protection_checks(t: dict[str, Any], probes: bool) -> list[dict[str, Any]]:
+    """O site bloqueou a ferramenta a meio da análise: tem uma defesa ativa contra ataques automáticos."""
+    blk = t.get("blocked") or {}
+    if not blk:
+        return []
+    c = _ctx(t)
+    files = (t.get("active") or {}).get("files") or {}
+    answered = [f"{name} (HTTP {f['status']})" for name, f in files.items() if f.get("status")]
+    if probes:
+        trigger = ("poucos segundos depois de receber as sondas típicas de um ataque automático (páginas que não "
+                   "existem, terminadas em .php, .aspx e .jsp, e caminhos de CMS)")
+        sensitivity = ""
+    else:
+        trigger = ("ao fim de poucos pedidos normais (a página inicial, o robots.txt e ficheiros públicos como o "
+                   "humans.txt), sem sondas de ataque e com pedidos espaçados")
+        sensitivity = (" A proteção é muito sensível: reage ao padrão de um cliente automático (vários pedidos "
+                       "seguidos, alguns com resposta 404) e não só a pedidos agressivos, e espaçar os pedidos apenas "
+                       "atrasa o bloqueio.")
+    return [_check(
+        "Proteção ativa", "O site bloqueia ferramentas de reconhecimento automático",
+        f"Durante a análise, o site deixou de aceitar ligações do IP da ferramenta {trigger}. Isto mostra que existe "
+        "uma proteção ativa (firewall de aplicação/WAF, fail2ban ou equivalente) que reconhece tráfego automático e "
+        f"bloqueia a origem.{sensitivity} É uma boa prática: trava a fase de reconhecimento de um atacante logo no "
+        "início, antes de ele chegar a ver versões, páginas internas ou portas. A ter em conta: o bloqueio é por IP, "
+        "por isso numa rede partilhada (empresa, universidade, operador móvel) pode cortar o acesso a utilizadores "
+        "legítimos que saiam pelo mesmo IP; convém que a equipa saiba como desbloquear um IP e por quanto tempo dura "
+        "o bloqueio. Consequência para este relatório: os passos seguintes (crawler, versões, portas) foram "
+        "interrompidos, por isso a ausência de achados nessas áreas não significa que estejam bem.",
+        "footprint (deteção de bloqueio)", [],
+        [f"Bloqueio detetado às {blk.get('at')} ({blk.get('reason')}: o servidor deixou de aceitar ligações)",
+         "Pedidos respondidos antes do bloqueio: página inicial" + (", " + ", ".join(answered) if answered else ""),
+         "Sondas de atacante nesta análise: " + ("sim" if probes else "não"),
+         "Passos que tocam no site interrompidos a partir daí (crawler, versões, portas e vulnerabilidades)"],
+        [f"site {c['root']}: o alvo indicado ({t.get('target')})",
+         "a aplicação considera bloqueio quando o site já tinha respondido e depois falha 2 pedidos seguidos"],
+        "Resultado registado pela aplicação")]
+
+
+def good_checks(t: dict[str, Any], extra_ips: list[str] | tuple[str, ...] = (),
+                probes: bool = False) -> list[dict[str, Any]]:
     """Todas as verificações positivas de um alvo, pela ordem das áreas."""
     ips = ip_origins(t, extra_ips)
     ran = set(t.get("modules_run") or [])
-    checks: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = _protection_checks(t, probes)
     if not ran or "http" in ran:
         checks += _http_checks(t, ips)
     if not ran or "source" in ran:
@@ -506,7 +545,8 @@ def not_checked(t: dict[str, Any], all_modules: list[str]) -> list[str]:
 def summary_sentence(result: dict[str, Any]) -> str:
     """ "N verificações bem configuradas em M áreas" (para a capa e o início do relatório)."""
     extra_ips = ((result.get("config") or {}).get("port_scan") or {}).get("extra_ips") or []
-    checks = [c for t in result.get("targets", []) for c in good_checks(t, extra_ips)]
+    probes = bool((result.get("config") or {}).get("attack_probes"))
+    checks = [c for t in result.get("targets", []) for c in good_checks(t, extra_ips, probes)]
     total, areas = len(checks), len({c["area"] for c in checks})
     return (f"{total} verificaç{'ão' if total == 1 else 'ões'} bem configurada{'' if total == 1 else 's'} em "
             f"{areas} área{'' if areas == 1 else 's'}")
@@ -519,7 +559,8 @@ def build_good_blocks(result: dict[str, Any], options: dict[str, Any]) -> list[B
 
     extra_ips = ((result.get("config") or {}).get("port_scan") or {}).get("extra_ips") or []
     blocks: list[Block] = []
-    per_target = [(t, good_checks(t, extra_ips)) for t in result.get("targets", [])]
+    probes = bool((result.get("config") or {}).get("attack_probes"))
+    per_target = [(t, good_checks(t, extra_ips, probes)) for t in result.get("targets", [])]
     blocks.append(P(f"{summary_sentence(result)}. Este relatório complementa o de possíveis falhas: "
                     "mostra primeiro os dados obtidos (domínios, IPs, contactos, pessoas, tecnologias) e depois o que "
                     "foi analisado e está bem, com o comando usado, a parte do output que o comprova e de onde vieram "

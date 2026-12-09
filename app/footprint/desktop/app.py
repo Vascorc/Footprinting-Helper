@@ -139,7 +139,8 @@ STEP_NAMES = {"http": "Cabeçalhos HTTP", "tech": "Tecnologias", "source": "Cód
               "ports": "Portas (análise de IP)", "whois": "WHOIS do domínio", "rede": "Rede (dono dos IPs e network range)",
               "motores": "Motores de pesquisa (Shodan)", "competitiva": "Informação competitiva",
               "relatorio": "Relatório", "e-mail": "Envio por e-mail", "portas": "Portas",
-              "bloqueio": "Bloqueio do IP", "aviso": "Aviso"}
+              "bloqueio": "Bloqueio do IP", "aviso": "Aviso", "rest": "API REST (WordPress)",
+              "rest_api": "API REST (WordPress)"}
 FINAL_STEPS = ("relatorio", "e-mail", "portas")    # chaves de progresso que não são alvos
 
 
@@ -2847,10 +2848,13 @@ class MainWindow(QMainWindow):
             intrusive = "ports" in f.get("modules", [])
             desc = (f.get("description") or "").strip()
             short = desc.split(". ")[0].rstrip(".")
-            tags = ([("Predefinido", False)] if key == default else []) + ([("Analisa portas", True)] if intrusive else [])
+            probes = bool(f.get("attack_probes"))
+            tags = (([("Predefinido", False)] if key == default else []) + ([("Analisa portas", True)] if intrusive else [])
+                    + ([("Sondas de atacante", True)] if probes else []))
             card_ = OptionCard(key, f.get("label", key), short, tags=tags, compact=True)
             card_.setToolTip((desc + "\n\n" if desc else "") + f"Passos: {steps}."
-                             + ("\nManda pacotes aos IPs encontrados (análise de portas)." if intrusive else ""))
+                             + ("\nManda pacotes aos IPs encontrados (análise de portas)." if intrusive else "")
+                             + ("\nFaz as sondas de um ataque automático: muitos sites bloqueiam o IP." if probes else ""))
             card_.clicked.connect(lambda _=False, k=key: self.pick_flow(k))
             self.flow_cards.addWidget(card_, i // 3, i % 3)
             self.flow_card_widgets[key] = card_
@@ -3033,6 +3037,12 @@ class MainWindow(QMainWindow):
                 cl.addRow(self.flow_js)
                 r.addWidget(self.flow_crawler_box)
                 self.flow_mods["crawler"].toggled.connect(self.flow_crawler_box.setVisible)
+        self.flow_probes = QCheckBox("Sondas de atacante (intrusivo)")
+        self.flow_probes.setToolTip("Pede páginas que não existem (.php, .aspx, .jsp) e caminhos de CMS (wp-json, readme, "
+                                    "CHANGELOG), como um ataque automático faria. Mostra o que um atacante consegue saber, "
+                                    "mas muitos sites com WAF/fail2ban bloqueiam o seu IP ao detetá-las.")
+        r.addWidget(self.flow_probes)
+        r.addWidget(hint("Fora do Completo. Se o site bloquear a análise, o relatório regista-o como proteção ativa."))
         self.flow_ports_box = QWidget()
         pb = QVBoxLayout(self.flow_ports_box)
         pb.setContentsMargins(26, 2, 0, 4)
@@ -3113,6 +3123,7 @@ class MainWindow(QMainWindow):
         self.flow_depth.setValue(int(f.get("crawl_depth", 2)))
         self.flow_pages.setValue(int(f.get("crawl_max_pages", 40)))
         self.flow_js.setChecked(bool(f.get("render_js")))
+        self.flow_probes.setChecked(bool(f.get("attack_probes")))
         self.flow_crawler_box.setVisible("crawler" in f["modules"])
         self.flow_ports.set_values(f.get("port_scan") or {})
         self._toggle_flow_ports("ports" in f["modules"])
@@ -3184,7 +3195,8 @@ class MainWindow(QMainWindow):
         port_scan.enabled = "ports" in modules
         s["flows"][key] = {"label": name, "description": "", "modules": modules,
                            "crawl_depth": self.flow_depth.value(), "crawl_max_pages": self.flow_pages.value(),
-                           "render_js": self.flow_js.isChecked(), "port_scan": asdict(port_scan)}
+                           "render_js": self.flow_js.isChecked(), "attack_probes": self.flow_probes.isChecked(),
+                           "port_scan": asdict(port_scan)}
         storage.save_settings(s)
         self.refresh_flows(key)
         self.flow_msg.ok(f"Fluxo “{name}” guardado. Já aparece em Analisar e no Agendamento.")

@@ -31,7 +31,8 @@ class LabScan(unittest.TestCase):
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         lab_server.Handler.visited.clear()
         # Sem varrimento de portas: o laboratório testa a análise do site (as portas têm testes próprios).
-        cls.result = asyncio.run(run_scan(ScanConfig.from_preset([URL], "completo", port_scan={"enabled": False})))
+        # Fluxo "ataque" = Completo + sondas de atacante, para testar também a leitura das páginas de erro.
+        cls.result = asyncio.run(run_scan(ScanConfig.from_preset([URL], "ataque", port_scan={"enabled": False})))
         cls.t = cls.result["targets"][0]
         cls.exp = lab_server.EXPECTED
 
@@ -204,6 +205,33 @@ class Units(unittest.TestCase):
         self.assertEqual(sent, ["seguranca@lab.pt"])
         self.assertIn("seguranca@lab.pt", received["rcpt"])
         self.assertIn("anexo.pdf", received["data"])
+
+
+
+class LabCompletoSemSondas(unittest.TestCase):
+    """O Completo não faz sondas de atacante (variantes .php/.aspx/.jsp, caminhos de CMS); só a página de erro genérica."""
+
+    def test_completo_does_not_probe(self):
+        server = lab_server.serve(PORT + 1)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            lab_server.Handler.visited.clear()
+            url = f"http://127.0.0.1:{PORT + 1}"
+            result = asyncio.run(run_scan(ScanConfig.from_preset([url], "completo", port_scan={"enabled": False})))
+        finally:
+            server.shutdown()
+            server.server_close()
+        t = result["targets"][0]
+        visited = list(lab_server.Handler.visited)
+        # Uma página de erro genérica (footprinting passivo) sim; as variantes .php/.aspx/.jsp (sondas) não.
+        errors = [u for u in visited if "nao-existe" in u]
+        self.assertEqual(len(errors), 1, visited)
+        self.assertFalse([u for u in errors if u.rsplit(".", 1)[-1] in ("php", "aspx", "jsp")], visited)
+        # Sondas de CMS do tech_fetch (ficam fora do Completo). O /wp-json/ é à parte: é a enumeração da API REST,
+        # que o Completo faz de propósito (um pedido ao índice público) quando deteta WordPress.
+        self.assertFalse([u for u in visited if any(x in u for x in ("CHANGELOG", "readme.html", "joomla.xml", "readme.txt"))])
+        self.assertEqual(t["active"]["error_page"]["version"], "2.4.41")    # a página de erro continua a ser lida
+        self.assertIn("robots.txt", t["active"]["files"])                 # os ficheiros públicos continuam
 
 
 if __name__ == "__main__":

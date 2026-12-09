@@ -35,7 +35,8 @@ def config_for(targets: list[str], flow: str | None = None, **overrides: Any) ->
     params = dict(targets=targets, preset=flow if flow in flows else "completo",
                   modules=[m for m in f.get("modules", []) if m in MODULES],
                   crawl_depth=int(f.get("crawl_depth", 2)), crawl_max_pages=int(f.get("crawl_max_pages", 40)),
-                  render_js=bool(f.get("render_js", False)), port_scan=PortScanOptions.from_dict(f.get("port_scan")))
+                  render_js=bool(f.get("render_js", False)), port_scan=PortScanOptions.from_dict(f.get("port_scan")),
+                  attack_probes=bool(f.get("attack_probes", False)))
     params.update({k: v for k, v in overrides.items() if v is not None})
     if isinstance(params.get("port_scan"), dict):
         params["port_scan"] = PortScanOptions.from_dict(params["port_scan"])

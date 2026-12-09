@@ -268,6 +268,12 @@ def build_simple_blocks(result: dict[str, Any], options: dict[str, Any]) -> list
         "media": "Não há nada que exija uma resposta de emergência, mas há pontos que facilitam fraudes por e-mail ou "
                  "dão pistas a um atacante e que devem ser corrigidos nas próximas semanas.",
         "baixa": "A exposição é reduzida: os pontos encontrados são sobretudo boas práticas a melhorar."}[level])
+    blocked = [t.get("target", "?") for t in targets if t.get("blocked")]
+    if blocked:
+        sentences.append(
+            f"Ponto positivo: {', '.join(blocked)} tem uma proteção ativa que reconhece ferramentas automáticas de "
+            "ataque e bloqueia quem as usa, e bloqueou a nossa análise a meio. É uma boa prática de segurança. "
+            "Por isso parte da análise não chegou a ser feita e o nível de risco acima pode estar subestimado.")
     sentences.append("As ações recomendadas estão no fim deste documento, com um responsável sugerido para cada uma.")
     b.append({"t": "p", "text": _scrub(" ".join(sentences))})
 

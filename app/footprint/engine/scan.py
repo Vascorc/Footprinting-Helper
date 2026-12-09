@@ -354,7 +354,7 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
             if "source" in mods and html:
                 tasks.append(run("source", sync(analyze_source, response, html)))
             if "active" in mods:
-                tasks.append(run("active", active_checks(client, final_url)))
+                tasks.append(run("active", active_checks(client, final_url, config.attack_probes)))
             if "crawler" in mods:
                 tasks.append(run("crawler", crawl(client, final_url, config.crawl_depth, config.crawl_max_pages,
                                                   config.render_js, timeout=config.timeout, progress=say)))
@@ -396,11 +396,13 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
 
         # As páginas de erro (URL aleatório, .php, .aspx, .jsp) completam a deteção de tecnologias.
         if result.get("tech") and response is not None and not blocked():
+            # Página de erro de um caminho aleatório (um pedido, footprinting passivo); as variantes .php/.aspx/.jsp
+            # só com as sondas de atacante. Testado: tirá-la não evitava bloqueios de IP.
             try:
                 pages = (result.get("active") or {}).get("_error_pages")
                 if pages is None:
-                    say("tech: a sondar páginas de erro")
-                    pages = await fetch_error_pages(client, final_url)
+                    say("tech: a sondar a página de erro")
+                    pages = await fetch_error_pages(client, final_url, extensions=config.attack_probes)
                 result["tech"] = enrich_with_error_pages(result["tech"], pages)
             except Exception as exc:
                 result["errors"]["tech_error_pages"] = f"{type(exc).__name__}: {exc}"
@@ -412,8 +414,8 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
                 result["tech"] = enrich_with_files(result["tech"], files)
             except Exception as exc:
                 result["errors"]["tech_files"] = f"{type(exc).__name__}: {exc}"
-            # Com a verificação ativa: ficheiros públicos do CMS detetado (feed, readme, wp-json, CHANGELOG…).
-            if "active" in mods:
+            # Sondas de atacante: ficheiros públicos do CMS detetado (feed, readme, wp-json, CHANGELOG…).
+            if "active" in mods and config.attack_probes:
                 try:
                     say("tech: a confirmar versão do CMS")
                     probes = await fetch_cms_probes(client, final_url, result["tech"])
@@ -438,7 +440,7 @@ async def scan_target(target: str, config: ScanConfig, progress: Progress | None
 
         # API REST do WordPress: o /wp-json/ é público e lista os namespaces e rotas (core e plugins). Só é pedido
         # quando há sinais de WordPress, para não acrescentar um pedido a sites que não o usam.
-        if response is not None:
+        if response is not None and not blocked():
             crawler = result.get("crawler") or {}
             urls_seen = list(crawler.get("_all_urls", [])) or (extract_links(html, final_url) if html else [])
             tech_names = " ".join((t.get("name") or "").lower() for t in (result.get("tech") or {}).get("technologies", []))
