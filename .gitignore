@@ -49,6 +49,3 @@ desktop.ini
 # Editores
 .vscode/
 .idea/
-
-# Ferramentas locais
-.claude/settings.local.json
